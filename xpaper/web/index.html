@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XPaper</title>
+<script>
+  // Apply the last theme before the first paint; app.js keeps it in sync with the saved setting.
+  try {
+    var theme = localStorage.getItem('xpaper-theme') || 'light';
+    if (theme === 'system') theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    document.documentElement.dataset.theme = theme;
+  } catch (error) {}
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <nav id="views"></nav>
+    <div class="side-head"><span>分类</span><button id="new-cat" title="新建分类">＋</button></div>
+    <nav id="cats"></nav>
+    <div class="side-head"><span>所在文件夹</span></div>
+    <nav id="places"></nav>
+    <div id="side-foot">
+      <nav id="extra"></nav>
+      <div id="scan-status"></div>
+    </div>
+  </aside>
+
+  <section id="list-pane">
+    <header>
+      <input id="search" type="search" placeholder="搜索标题、作者、摘要、文件名" autocomplete="off" spellcheck="false">
+      <select id="sort" title="排序">
+        <option value="added">最近添加</option>
+        <option value="year">年份</option>
+        <option value="title">标题</option>
+      </select>
+    </header>
+    <div id="count"></div>
+    <ul id="list" tabindex="0"></ul>
+  </section>
+
+  <section id="detail"></section>
+</div>
+
+<div id="popover" hidden></div>
+<div id="modal" hidden><div id="modal-box"></div></div>
+<div id="toast" hidden></div>
+<div id="notice" role="status" aria-live="polite" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
