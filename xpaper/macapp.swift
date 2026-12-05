@@ -36,21 +36,141 @@ private func appearance(for look: String) -> NSAppearance? {
     }
 }
 
+// MARK: - highlights (kept in the library by the XPaper server, never written into the PDF)
+
+private let highlightColorKey = "highlightColor"   // the colour picked last
+private let highlightColors: [(name: String, label: String, color: NSColor)] = [
+    ("yellow", "黄色", NSColor(srgbRed: 1.00, green: 0.89, blue: 0.40, alpha: 1)),   // multiplied onto the page
+    ("green", "绿色", NSColor(srgbRed: 0.72, green: 0.91, blue: 0.62, alpha: 1)),
+    ("blue", "蓝色", NSColor(srgbRed: 0.66, green: 0.82, blue: 1.00, alpha: 1)),
+    ("pink", "粉色", NSColor(srgbRed: 1.00, green: 0.72, blue: 0.84, alpha: 1)),
+]
+
+private func highlightColor(_ name: String) -> NSColor {
+    (highlightColors.first { $0.name == name } ?? highlightColors[0]).color
+}
+
+private func highlightLabel(_ name: String) -> String {
+    (highlightColors.first { $0.name == name } ?? highlightColors[0]).label
+}
+
+/// A small round colour sample for menus.
+private func swatch(_ color: NSColor) -> NSImage {
+    NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
+        color.setFill()
+        NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1)).fill()
+        return true
+    }
+}
+
+private let queryAllowed = CharacterSet(charactersIn:
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/")
+
+/// One JSON request to the XPaper server. `done` runs on the main thread with the reply, or with an error message.
+private func callServer(_ method: String, _ route: String, _ body: [String: Any]? = nil,
+                        _ done: @escaping ([String: Any]?, String?) -> Void) {
+    guard let url = URL(string: "http://127.0.0.1:\(port)\(route)") else { return done(nil, "地址不对") }
+    var request = URLRequest(url: url)
+    request.httpMethod = method
+    request.timeoutInterval = 10
+    request.cachePolicy = .reloadIgnoringLocalCacheData
+    if method != "GET" {   // the server takes changes only as JSON
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body ?? [:])
+    }
+    URLSession.shared.dataTask(with: request) { data, response, error in
+        let reply = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        DispatchQueue.main.async {
+            if status == 200, let reply = reply {
+                done(reply, nil)
+            } else if let message = reply?["error"] as? String {
+                done(nil, message)
+            } else {
+                done(nil, error.map { "连不上 XPaper 服务（\($0.localizedDescription)）" } ?? "XPaper 服务出错（\(status)）")
+            }
+        }
+    }.resume()
+}
+
+/// Highlights need PDFKit's page overlays (macOS 13 and later).
+private var highlightsAvailable: Bool {
+    if #available(macOS 13, *) { return true }
+    return false
+}
+
+/// Paints one page's highlights. PDFKit places it over the page and scales it with the zoom.
+/// Highlights are not PDF annotations: nothing is added to the document, and PDFKit's own
+/// markup controls never appear.
+final class HighlightOverlay: NSView {
+    let page: PDFPage
+    let box: PDFDisplayBox
+    var paint: [(NSRect, NSColor)] = [] { didSet { needsDisplay = true } }
+
+    init(page: PDFPage, box: PDFDisplayBox) {
+        self.page = page
+        self.box = box
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.compositingFilter = CIFilter(name: "CIMultiplyBlendMode")   // like a highlighter: text stays dark
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }   // clicks and selection go to the page
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !paint.isEmpty, let context = NSGraphicsContext.current?.cgContext else { return }
+        // Page space → the displayed box (crop, rotation) → this view's size.
+        let shown = page.bounds(for: box).applying(page.transform(for: box))
+        guard shown.width > 0, shown.height > 0 else { return }
+        context.scaleBy(x: bounds.width / shown.width, y: bounds.height / shown.height)
+        context.translateBy(x: -shown.minX, y: -shown.minY)
+        context.concatenate(page.transform(for: box))
+        for (rect, color) in paint {
+            context.setFillColor(color.cgColor)
+            context.fill(rect)
+        }
+    }
+}
+
+/// The reader's PDF view: puts the highlight items at the top of the right-click menu.
+final class ReaderPDFView: PDFView {
+    weak var reader: Reader?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let base = super.menu(for: event)
+        let ours = reader?.contextItems(at: convert(event.locationInWindow, from: nil)) ?? []
+        guard !ours.isEmpty else { return base }
+        let menu = NSMenu()
+        ours.forEach(menu.addItem)
+        if let base = base, !base.items.isEmpty {
+            menu.addItem(.separator())
+            for item in base.items { menu.addItem(item.copy() as! NSMenuItem) }
+        }
+        return menu
+    }
+}
+
 // MARK: - reader
 
-/// One PDF in a tab: thumbnails, zoom, find, and the page it was left on.
-final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate {
+/// One PDF in a tab: thumbnails, zoom, find, highlights, and the page it was left on.
+final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation {
     let path: String
     let window: NSWindow
     var onClose: ((Reader) -> Void)?
 
-    private let pdfView = PDFView()
+    private let pdfView = ReaderPDFView()
     private let thumbnails = PDFThumbnailView()
     private let pageLabel = NSTextField(labelWithString: "")
     private var searchItem: NSSearchToolbarItem?
     private var matches: [PDFSelection] = []
     private var matchIndex = 0
     private var matchText = ""
+    private struct Mark { let id: Int; var color: String; let page: PDFPage; let rects: [NSRect] }
+    private var marks: [Int: Mark] = [:]   // highlight id in the library → where it is drawn
+    private var overlays: [ObjectIdentifier: HighlightOverlay] = [:]   // per page on screen
+    private var highlightItem: NSMenuToolbarItem?
 
     init?(path: String, title: String) {
         guard let document = PDFDocument(url: URL(fileURLWithPath: path)), !document.isLocked else { return nil }
@@ -60,6 +180,8 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate {
                           backing: .buffered, defer: false)
         super.init()
 
+        pdfView.reader = self
+        if #available(macOS 13, *) { pdfView.pageOverlayViewProvider = self }   // before the document is set
         pdfView.document = document
         pdfView.autoScales = true
         pdfView.displayMode = .singlePageContinuous
@@ -98,6 +220,7 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate {
 
         NotificationCenter.default.addObserver(self, selector: #selector(pageChanged),
                                                name: .PDFViewPageChanged, object: pdfView)
+        loadHighlights()
     }
 
     /// Back to the page it was left on (after the tab is on screen, so the layout is known).
@@ -176,6 +299,184 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate {
         UserDefaults.standard.set(pages, forKey: pagesKey)
     }
 
+    // MARK: highlights
+
+    private var lastColor: String {
+        get { UserDefaults.standard.string(forKey: highlightColorKey) ?? "yellow" }
+        set {
+            UserDefaults.standard.set(newValue, forKey: highlightColorKey)
+            refreshHighlightItem()
+        }
+    }
+
+    private var hasSelection: Bool {
+        !(pdfView.currentSelection?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @objc func xpHighlight(_ sender: Any?) { highlightSelection(lastColor) }
+    @objc func xpRemoveHighlight(_ sender: Any?) { remove(marksInSelection()) }
+
+    /// A colour from a menu: remembered, and used on the selected text if there is any.
+    @objc private func highlightIn(_ sender: NSMenuItem) {
+        guard let color = sender.representedObject as? String else { return }
+        lastColor = color
+        if hasSelection { highlightSelection(color) }
+    }
+
+    @objc private func recolor(_ sender: NSMenuItem) {
+        guard let color = sender.representedObject as? String, let mark = marks[sender.tag] else { return }
+        callServer("PATCH", "/api/highlights/\(mark.id)", ["color": color]) { [weak self] _, error in
+            guard let self = self else { return }
+            if let error = error { return self.complain("没能改颜色", error) }
+            self.marks[mark.id]?.color = color
+            self.repaint(mark.page)
+        }
+    }
+
+    @objc private func removeMark(_ sender: NSMenuItem) { remove([sender.tag]) }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(xpHighlight(_:)): return highlightsAvailable && hasSelection
+        case #selector(xpRemoveHighlight(_:)): return !marksInSelection().isEmpty
+        default: return true
+        }
+    }
+
+    /// Right-click items: highlight the selected text, or recolour / remove the highlight under the pointer.
+    func contextItems(at point: NSPoint) -> [NSMenuItem] {
+        var items: [NSMenuItem] = []
+        guard highlightsAvailable else { return items }
+        if hasSelection {
+            let now = NSMenuItem(title: "高亮（\(highlightLabel(lastColor))）", action: #selector(xpHighlight(_:)), keyEquivalent: "")
+            now.image = swatch(highlightColor(lastColor))
+            now.target = self
+            let other = NSMenuItem(title: "用其他颜色高亮", action: nil, keyEquivalent: "")
+            other.submenu = colorMenu(#selector(highlightIn(_:)), current: nil)
+            items += [now, other]
+        }
+        if let id = mark(at: point), let mark = marks[id] {
+            if !items.isEmpty { items.append(.separator()) }
+            let colors = NSMenuItem(title: "高亮颜色", action: nil, keyEquivalent: "")
+            colors.submenu = colorMenu(#selector(recolor(_:)), current: mark.color, tag: id)
+            let remove = NSMenuItem(title: "删除高亮", action: #selector(removeMark(_:)), keyEquivalent: "")
+            remove.tag = id
+            remove.target = self
+            items += [colors, remove]
+        }
+        return items
+    }
+
+    private func colorMenu(_ action: Selector, current: String?, tag: Int = 0) -> NSMenu {
+        let menu = NSMenu()
+        for entry in highlightColors {
+            let item = NSMenuItem(title: entry.label, action: action, keyEquivalent: "")
+            item.image = swatch(entry.color)
+            item.representedObject = entry.name
+            item.tag = tag
+            item.target = self
+            item.state = entry.name == current ? .on : .off
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    private func refreshHighlightItem() {
+        guard let item = highlightItem else { return }
+        item.toolTip = "用\(highlightLabel(lastColor))高亮所选文字（⌃⌘H）；点箭头换颜色"
+        item.menu = colorMenu(#selector(highlightIn(_:)), current: lastColor)
+    }
+
+    private func highlightSelection(_ color: String) {
+        guard let document = pdfView.document, let selection = pdfView.currentSelection else { return NSSound.beep() }
+        // One saved highlight per page, one rectangle per line (PDF page space).
+        var pages: [Int: (rects: [[Double]], text: [String])] = [:]
+        for line in selection.selectionsByLine() {
+            for page in line.pages {
+                let box = line.bounds(for: page)
+                guard box.width > 0.5, box.height > 0.5 else { continue }
+                let index = document.index(for: page)
+                pages[index, default: ([], [])].rects.append([box.minX, box.minY, box.width, box.height].map { Double($0) })
+                if let text = line.string { pages[index, default: ([], [])].text.append(text) }
+            }
+        }
+        guard !pages.isEmpty else { return NSSound.beep() }
+        pdfView.clearSelection()
+        for (index, entry) in pages.sorted(by: { $0.key < $1.key }) {
+            let body: [String: Any] = ["path": path, "page": index, "rects": entry.rects, "color": color,
+                                       "text": entry.text.joined(separator: " ")]
+            callServer("POST", "/api/highlights", body) { [weak self] reply, error in
+                guard let self = self else { return }
+                if let mark = reply?["highlight"] as? [String: Any] { self.draw(mark) } else { self.complain("高亮没有保存", error) }
+            }
+        }
+    }
+
+    private func loadHighlights() {
+        guard highlightsAvailable else { return }
+        let query = path.addingPercentEncoding(withAllowedCharacters: queryAllowed) ?? ""
+        callServer("GET", "/api/highlights?path=" + query) { [weak self] reply, _ in
+            (reply?["highlights"] as? [[String: Any]])?.forEach { self?.draw($0) }
+        }
+    }
+
+    /// Shows one saved highlight (drawn on screen only; the file is never written).
+    private func draw(_ data: [String: Any]) {
+        guard let id = data["id"] as? Int, marks[id] == nil, let index = data["page"] as? Int,
+              let page = pdfView.document?.page(at: index), let rects = data["rects"] as? [[Double]] else { return }
+        let boxes = rects.filter { $0.count == 4 }.map { NSRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
+        marks[id] = Mark(id: id, color: data["color"] as? String ?? "yellow", page: page, rects: boxes)
+        repaint(page)
+    }
+
+    fileprivate func paint(for page: PDFPage) -> [(NSRect, NSColor)] {
+        marks.values.filter { $0.page == page }.sorted { $0.id < $1.id }
+            .flatMap { mark in mark.rects.map { ($0, highlightColor(mark.color)) } }
+    }
+
+    /// Redraws a page's highlights if the page is on screen (otherwise its overlay is made with them).
+    private func repaint(_ page: PDFPage) {
+        overlays[ObjectIdentifier(page)]?.paint = paint(for: page)
+    }
+
+    private func remove(_ ids: [Int]) {
+        for id in ids {
+            callServer("DELETE", "/api/highlights/\(id)") { [weak self] _, error in
+                guard let self = self else { return }
+                if let error = error, error != "not found" { return self.complain("没能删除高亮", error) }
+                if let gone = self.marks.removeValue(forKey: id) { self.repaint(gone.page) }
+            }
+        }
+    }
+
+    /// The highlight under a point of the PDF view, if any.
+    private func mark(at point: NSPoint) -> Int? {
+        guard let page = pdfView.page(for: point, nearest: false) else { return nil }
+        let spot = pdfView.convert(point, to: page)
+        return marks.values.first { mark in
+            mark.page == page && mark.rects.contains { $0.insetBy(dx: -1, dy: -1).contains(spot) }
+        }?.id
+    }
+
+    /// Highlights that overlap the selected text.
+    private func marksInSelection() -> [Int] {
+        guard hasSelection, let selection = pdfView.currentSelection else { return [] }
+        var boxes: [(page: PDFPage, box: NSRect)] = []
+        for line in selection.selectionsByLine() {
+            for page in line.pages { boxes.append((page, line.bounds(for: page))) }
+        }
+        return marks.values.filter { mark in
+            boxes.contains { $0.page == mark.page && mark.rects.contains(where: $0.box.intersects) }
+        }.map(\.id).sorted()
+    }
+
+    private func complain(_ title: String, _ message: String?) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message ?? "XPaper 服务没有回应。"
+        alert.beginSheetModal(for: window)
+    }
+
     func windowWillClose(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self)
         onClose?(self)
@@ -185,11 +486,13 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate {
 
     private let order: [NSToolbarItem.Identifier] = [
         .init("thumbs"), .init("zoomOut"), .init("zoomIn"), .init("fit"), .init("page"),
-        .flexibleSpace, .init("search"), .init("open"), .init("reveal"),
+        .flexibleSpace, .init("highlight"), .init("search"), .init("open"), .init("reveal"),
     ]
 
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { order }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { order }
+    private var shown: [NSToolbarItem.Identifier] { highlightsAvailable ? order : order.filter { $0.rawValue != "highlight" } }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { shown }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { shown }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
@@ -211,6 +514,17 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate {
         case "fit": return button("arrow.left.and.right", "适合宽度", #selector(xpFitWidth(_:)))
         case "open": return button("arrow.up.forward.app", "用默认应用打开", #selector(xpOpenElsewhere(_:)))
         case "reveal": return button("folder", "在 Finder 中显示", #selector(xpReveal(_:)))
+        case "highlight":
+            let item = NSMenuToolbarItem(itemIdentifier: id)
+            item.label = "高亮"
+            item.paletteLabel = "高亮"
+            item.image = NSImage(systemSymbolName: "highlighter", accessibilityDescription: "高亮")
+            item.showsIndicator = true
+            item.target = self
+            item.action = #selector(xpHighlight(_:))
+            highlightItem = item
+            refreshHighlightItem()
+            return item
         case "page":
             let item = NSToolbarItem(itemIdentifier: id)
             item.label = "页码"
@@ -227,6 +541,20 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate {
             return item
         default: return nil
         }
+    }
+}
+
+@available(macOS 13, *)
+extension Reader: PDFPageOverlayViewProvider {
+    func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> NSView? {
+        let overlay = HighlightOverlay(page: page, box: view.displayBox)
+        overlay.paint = paint(for: page)
+        overlays[ObjectIdentifier(page)] = overlay
+        return overlay
+    }
+
+    func pdfView(_ pdfView: PDFView, willEndDisplayingOverlayView overlayView: NSView, for page: PDFPage) {
+        if overlays[ObjectIdentifier(page)] === overlayView { overlays[ObjectIdentifier(page)] = nil }
     }
 }
 
@@ -517,6 +845,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             item("在文中查找", #selector(Reader.xpFind(_:)), "f"),
             item("查找下一个", #selector(Reader.xpFindNext(_:)), "g"),
             item("查找上一个", #selector(Reader.xpFindPrevious(_:)), "g", [.command, .shift]),
+            .separator(),
+            item("高亮所选文字", #selector(Reader.xpHighlight(_:)), "h", [.command, .control]),
+            item("删除所选文字上的高亮", #selector(Reader.xpRemoveHighlight(_:)), ""),
         ])
         let reloadItem = item("重新载入文献库", #selector(reload), "r")
         reloadItem.target = self

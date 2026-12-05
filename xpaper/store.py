@@ -69,6 +69,18 @@ CREATE TABLE IF NOT EXISTS paper_categories (
     category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
     PRIMARY KEY (paper_id, category_id)
 );
+-- Highlights made in the app's reader. Kept here, never written into the PDF. Keyed by the file's
+-- content, so every copy of the same PDF shows them, and they survive moves.
+CREATE TABLE IF NOT EXISTS highlights (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    digest  TEXT NOT NULL,
+    page    INTEGER NOT NULL,                -- 0-based
+    rects   TEXT NOT NULL,                   -- [[x, y, width, height], ...] in PDF page space, one per line
+    color   TEXT NOT NULL DEFAULT 'yellow',
+    text    TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS highlights_digest ON highlights(digest);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO meta(key, value) VALUES ('rev', '0');
 """
@@ -530,6 +542,58 @@ def categorize(refs, add=(), remove=(), replace=None, create=False) -> list:
 
 
 # ── used by the scanner ─────────────────────────────────────────────────────
+
+# ── highlights (the app's reader) ───────────────────────────────────────────
+# Single statements outside write(): a highlight does not change the list, so the page need not reload.
+
+HIGHLIGHT_COLORS = ("yellow", "green", "blue", "pink")
+
+
+def _digest_of(path: str) -> str:
+    row = connect().execute("SELECT digest FROM files WHERE path = ?", (str(path),)).fetchone()
+    if not row:
+        raise XPaperError("这个文件不在文献库里")
+    return row["digest"]
+
+
+def _highlight(row) -> dict:
+    return {"id": row["id"], "page": row["page"], "rects": json.loads(row["rects"]), "color": row["color"],
+            "text": row["text"], "created": row["created"]}
+
+
+def highlights(path: str) -> list:
+    rows = connect().execute("SELECT * FROM highlights WHERE digest = ? ORDER BY page, id",
+                             (_digest_of(path),)).fetchall()
+    return [_highlight(row) for row in rows]
+
+
+def add_highlight(path: str, page, rects, color: str = "yellow", text: str = "") -> dict:
+    if color not in HIGHLIGHT_COLORS:
+        raise XPaperError("高亮颜色只能是 " + "、".join(HIGHLIGHT_COLORS))
+    try:
+        page = int(page)
+        boxes = [[float(value) for value in rect] for rect in rects]
+    except (TypeError, ValueError):
+        raise XPaperError("高亮的位置不对") from None
+    if page < 0 or not boxes or any(len(box) != 4 for box in boxes):
+        raise XPaperError("高亮的位置不对")
+    conn = connect()
+    cursor = conn.execute("INSERT INTO highlights(digest, page, rects, color, text, created) VALUES (?, ?, ?, ?, ?, ?)",
+                          (_digest_of(path), page, json.dumps(boxes), color, str(text or "")[:4000], now()))
+    return _highlight(conn.execute("SELECT * FROM highlights WHERE id = ?", (cursor.lastrowid,)).fetchone())
+
+
+def set_highlight_color(highlight_id, color: str) -> None:
+    if color not in HIGHLIGHT_COLORS:
+        raise XPaperError("高亮颜色只能是 " + "、".join(HIGHLIGHT_COLORS))
+    if connect().execute("UPDATE highlights SET color = ? WHERE id = ?", (color, int(highlight_id))).rowcount == 0:
+        raise LookupError(highlight_id)
+
+
+def delete_highlight(highlight_id) -> None:
+    if connect().execute("DELETE FROM highlights WHERE id = ?", (int(highlight_id),)).rowcount == 0:
+        raise LookupError(highlight_id)
+
 
 def known_files() -> dict:
     rows = connect().execute("SELECT path, paper_id, digest, size, mtime, role FROM files").fetchall()

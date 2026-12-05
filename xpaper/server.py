@@ -15,7 +15,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import __version__, scanner, store, updates
 
@@ -26,6 +26,7 @@ MAX_BODY = 512 * 1024
 STARTED = time.time()   # tells the page when the server has restarted
 RESCAN_EVERY = 60      # seconds between quiet checks for new PDFs
 PAPER_PATH = re.compile(r"^/api/papers/([0-9a-f]{8})(/fetch)?$")
+HIGHLIGHT_PATH = re.compile(r"^/api/highlights/(\d+)$")
 PDF_PATH = re.compile(r"^/api/pdf/([0-9a-f]{8})/(\d+)$")   # read a PDF in the browser (the app has its own reader)
 
 
@@ -208,6 +209,12 @@ class Handler(BaseHTTPRequestHandler):
                              "update": self.server.updater.status, "version": updates.current_version()})
         elif path == "/api/ping":
             self._json(200, {"app": "xpaper", "version": __version__, "started": STARTED})
+        elif path == "/api/highlights":
+            target = (parse_qs(urlsplit(self.path).query).get("path") or [""])[0]
+            try:
+                self._json(200, {"highlights": store.highlights(target)})
+            except store.XPaperError as exc:
+                self._error(404, str(exc))
         elif path == "/api/events" and self.command == "GET":
             self._events()
         elif PDF_PATH.match(path):
@@ -266,6 +273,9 @@ class Handler(BaseHTTPRequestHandler):
                 store.update_paper(ref, kind=body.get("kind"))
             self.server.monitor.request()      # entries moved into the list get looked up
             return None
+        if path == "/api/highlights":
+            return {"highlight": store.add_highlight(body.get("path") or "", body.get("page"), body.get("rects") or [],
+                                                     str(body.get("color") or "yellow"), body.get("text") or "")}
         if path == "/api/update/check":
             return {"update": self.server.updater.check(manual=True)}
         if path == "/api/update/install":
@@ -287,6 +297,9 @@ class Handler(BaseHTTPRequestHandler):
         raise LookupError(path)
 
     def _patch(self, path: str, body: dict):
+        if HIGHLIGHT_PATH.match(path):
+            store.set_highlight_color(HIGHLIGHT_PATH.match(path).group(1), str(body.get("color") or ""))
+            return None
         match = PAPER_PATH.match(path)
         if not match or match.group(2):
             raise LookupError(path)
@@ -307,6 +320,9 @@ class Handler(BaseHTTPRequestHandler):
         return {"settings": saved}
 
     def _delete(self, path: str, _body: dict):
+        if HIGHLIGHT_PATH.match(path):
+            store.delete_highlight(HIGHLIGHT_PATH.match(path).group(1))
+            return None
         match = PAPER_PATH.match(path)
         if not match or match.group(2):
             raise LookupError(path)
