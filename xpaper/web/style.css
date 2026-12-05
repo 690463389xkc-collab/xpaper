@@ -149,6 +149,7 @@ body { overflow: hidden; }
 #side nav a:hover { background: var(--wash); }
 #side nav a.on { background: var(--pick); color: var(--accent); }
 #side nav a.drop { outline: 1px solid var(--accent); }
+#side nav a.update { color: var(--accent); font-weight: 600; }
 #side nav a .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #side nav a .n { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
 #side nav a .more { visibility: hidden; border: 0; padding: 0 4px; background: none; color: var(--soft); line-height: 1; }
@@ -273,3 +274,5 @@ body { overflow: hidden; }
 #modal-box .full button { flex: none; }
 #scan-status button.plain { font-size: 12px; }
 #modal-box .muted { color: var(--faint); font-size: 12.5px; }
+#modal-box .notes { white-space: pre-line; padding: 8px 10px; border-left: 2px solid var(--line); }
+#modal-box code { font-size: 12px; }

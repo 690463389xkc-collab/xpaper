@@ -10,18 +10,20 @@ import mimetypes
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import __version__, scanner, store
+from . import __version__, scanner, store, updates
 
 WEB_ROOT = Path(__file__).with_name("web").resolve()
 DEFAULT_PORT = 3778
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
 MAX_BODY = 512 * 1024
+STARTED = time.time()   # tells the page when the server has restarted
 RESCAN_EVERY = 60      # seconds between quiet checks for new PDFs
 PAPER_PATH = re.compile(r"^/api/papers/([0-9a-f]{8})(/fetch)?$")
 PDF_PATH = re.compile(r"^/api/pdf/([0-9a-f]{8})/(\d+)$")   # read a PDF in the browser (the app has its own reader)
@@ -69,6 +71,50 @@ class Monitor(threading.Thread):
                 self.status = {**self.status, "phase": "idle", "error": str(exc),
                                "tick": self.status["tick"] + 1}
             self.wake.wait(RESCAN_EVERY)
+
+
+class Updater:
+    """The latest answer from GitHub, and the automatic check (at most about once a day)."""
+
+    def __init__(self):
+        self.status = {}
+        self.tick = 0
+        self.lock = threading.Lock()
+
+    def check(self, manual: bool = False) -> dict:
+        with self.lock:
+            result = updates.check()
+            if result.get("ok"):
+                updates.remember_check(result["checked"])
+            self.status = {**result, "manual": manual}
+            self.tick += 1
+            return self.status
+
+    def start(self) -> None:
+        def auto():
+            time.sleep(8)          # let the first scan get going
+            if os.environ.get("XPAPER_NO_UPDATE_CHECK") or not store.settings().get("update_auto", True):
+                return
+            if updates.due():
+                self.check()
+        threading.Thread(target=auto, name="update-check", daemon=True).start()
+
+
+def _restart_soon() -> None:
+    """Run this server again from the updated folder: same process id, so the app keeps track of it."""
+    def later():
+        time.sleep(0.6)                                     # let the reply go out
+        held = scanner._lock.acquire(timeout=20)            # not in the middle of writing the library
+        sys.stdout.flush()
+        sys.stderr.flush()
+        command = updates.restart_command()
+        try:
+            os.execv(command[0], command)
+        except OSError as exc:                              # keep running the old code rather than hang
+            print(f"restart failed: {exc}", flush=True)
+            if held:
+                scanner._lock.release()
+    threading.Thread(target=later, name="restart", daemon=True).start()
 
 
 def _hostname(value: str) -> str:
@@ -158,9 +204,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urlsplit(self.path).path
         if path == "/api/library":
-            self._json(200, {**store.library(), "scan": self.server.monitor.status})
+            self._json(200, {**store.library(), "scan": self.server.monitor.status,
+                             "update": self.server.updater.status, "version": updates.current_version()})
         elif path == "/api/ping":
-            self._json(200, {"app": "xpaper", "version": __version__})
+            self._json(200, {"app": "xpaper", "version": __version__, "started": STARTED})
         elif path == "/api/events" and self.command == "GET":
             self._events()
         elif PDF_PATH.match(path):
@@ -219,6 +266,18 @@ class Handler(BaseHTTPRequestHandler):
                 store.update_paper(ref, kind=body.get("kind"))
             self.server.monitor.request()      # entries moved into the list get looked up
             return None
+        if path == "/api/update/check":
+            return {"update": self.server.updater.check(manual=True)}
+        if path == "/api/update/install":
+            return updates.install(str(body.get("tag") or ""))
+        if path == "/api/update/page":
+            page = str(self.server.updater.status.get("page") or updates.RELEASES_URL)
+            subprocess.run(["/usr/bin/open", page if page.startswith("https://github.com/") else updates.RELEASES_URL],
+                           check=False)
+            return None
+        if path == "/api/restart":
+            _restart_soon()
+            return None
         if path == "/api/categories":
             return {"categories": store.add_category(body.get("name"))}
         if path == "/api/categories/rename":
@@ -241,7 +300,8 @@ class Handler(BaseHTTPRequestHandler):
     def _put(self, path: str, body: dict):
         if path != "/api/settings":
             raise LookupError(path)
-        saved = store.save_settings(**{key: body[key] for key in ("roots", "online", "theme") if key in body})
+        saved = store.save_settings(**{key: body[key] for key in ("roots", "online", "theme", "update_auto")
+                                       if key in body})
         if "roots" in body or "online" in body:     # a theme change needs no rescan
             self.server.monitor.request()
         return {"settings": saved}
@@ -262,10 +322,11 @@ class Handler(BaseHTTPRequestHandler):
         last, idle = None, 0
         try:
             while True:
-                current = (store.revision(), self.server.monitor.status["tick"])
+                current = (store.revision(), self.server.monitor.status["tick"], self.server.updater.tick)
                 if current != last:
                     last, idle = current, 0
-                    payload = json.dumps({"rev": current[0], "scan": self.server.monitor.status}, ensure_ascii=False)
+                    payload = json.dumps({"rev": current[0], "scan": self.server.monitor.status,
+                                          "update": self.server.updater.status}, ensure_ascii=False)
                     self.wfile.write(f"data: {payload}\n\n".encode())
                     self.wfile.flush()
                 else:
@@ -314,6 +375,8 @@ def serve(port: int = DEFAULT_PORT, open_browser: bool = False, verbose: bool = 
     httpd.verbose = verbose
     httpd.monitor = Monitor()
     httpd.monitor.start()
+    httpd.updater = Updater()
+    httpd.updater.start()
     url = f"http://localhost:{port}"
     print(f"XPaper is running at {url}", flush=True)
     print(f"Library: {store.db_path()}", flush=True)

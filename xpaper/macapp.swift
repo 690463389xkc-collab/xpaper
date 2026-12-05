@@ -307,7 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     private func waitForServer(attempt: Int) {
         guard let server = server else { return }
-        if !server.isRunning || attempt > 150 {   // 150 × 0.2 s = 30 s
+        // Long enough for the user to answer macOS's folder-access question after a rebuild.
+        if !server.isRunning || attempt > 600 {   // 600 × 0.2 s = 2 min
             return fail("XPaper 服务没有启动成功。如果移动过 XPaper 文件夹，请重新运行 xpaper install-app。\n详情见 ~/.xpaper/server.log")
         }
         probe { [weak self] running in
@@ -333,7 +334,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     private func buildWindow() {
         let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(self, name: "xpaper")   // folder picker, theme, reader
+        configuration.userContentController.add(self, name: "xpaper")   // folder picker, theme, reader, relaunch
+        // Tells the page what this build of the app can do (older builds do not set it).
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: "window.xpaperNative = { relaunch: true };", injectionTime: .atDocumentStart, forMainFrameOnly: true))
 
         webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
@@ -388,6 +392,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             if let path = body["path"] as? String { openReader(path, title: body["title"] as? String ?? "") }
         case "pickFolder":
             pickFolder()
+        case "relaunch":
+            relaunch(rebuild: body["rebuild"] as? Bool ?? false)
         default:
             break
         }
@@ -410,6 +416,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         (window.tabbedWindows?.last ?? window).addTabbedWindow(reader.window, ordered: .above)
         reader.window.makeKeyAndOrderFront(nil)
         DispatchQueue.main.async { reader.restorePage() }
+    }
+
+    /// After an update: quit, let a helper rebuild this app from the updated folder if asked, and open it again.
+    private func relaunch(rebuild: Bool) {
+        let script = [
+            "pid=\"$1\"; rebuild=\"$2\"; app=\"$3\"; shift 3",
+            "while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done",
+            "echo \"relaunch $(date): rebuild=$rebuild\"",
+            "if [ \"$rebuild\" = 1 ]; then \"$@\" install-app --dir \"$(dirname \"$app\")\" || echo 'rebuild failed'; fi",
+            "open \"$app\"",
+        ].joined(separator: "\n")
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", script, "xpaper-relaunch", String(ProcessInfo.processInfo.processIdentifier),
+                            rebuild ? "1" : "0", Bundle.main.bundlePath] + serverCommand
+        helper.standardInput = FileHandle.nullDevice
+        if let log = try? FileHandle(forWritingTo: logURL) {
+            log.seekToEndOfFile()
+            helper.standardOutput = log
+            helper.standardError = log
+        }
+        do {
+            try helper.run()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "无法重新打开 XPaper"
+            alert.informativeText = "请退出后手动重新打开。"
+                + (rebuild ? "这次更新需要先在 XPaper 文件夹里运行 bin/xpaper install-app。" : "")
+            alert.runModal()
+            return
+        }
+        NSApp.terminate(nil)
     }
 
     private func pickFolder() {

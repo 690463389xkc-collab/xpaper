@@ -6,6 +6,7 @@ const esc = (text) => String(text ?? '').replace(/[&<>"']/g, (ch) => (
 
 const state = {
   papers: [], byId: new Map(), categories: [], settings: { roots: [], online: true, theme: 'light' }, scan: {},
+  update: {}, version: '',
   view: 'all', query: '', sort: 'added',
   selected: new Set(), anchor: null, editing: null, shown: [], rev: -1, popover: null,
 };
@@ -74,7 +75,8 @@ function toast(message, duration = 3200) {
 
 async function load() {
   const data = await api('GET', '/api/library');
-  Object.assign(state, { papers: data.papers, categories: data.categories, settings: data.settings, scan: data.scan, rev: data.rev });
+  Object.assign(state, { papers: data.papers, categories: data.categories, settings: data.settings, scan: data.scan,
+    rev: data.rev, update: data.update || {}, version: data.version || '' });
   state.byId = new Map(data.papers.map((paper) => [paper.id, paper]));
   for (const paper of data.papers) {
     paper.hay = [paper.title, paper.authors.join(' '), paper.journal, paper.year || '', paper.doi, paper.abstract,
@@ -85,6 +87,7 @@ async function load() {
   applyTheme();
   render();
   noticeNew();
+  tellUpdate();
 }
 
 // ── new papers notice ───────────────────────────────────────────────────────
@@ -170,6 +173,11 @@ function listen() {
     const data = JSON.parse(event.data);
     state.scan = data.scan;
     renderScan();
+    if (data.update && data.update.checked !== state.update.checked) {
+      state.update = data.update;
+      renderSide();
+      tellUpdate();
+    }
     if (data.rev !== state.rev) load().catch(() => {});
   };
 }
@@ -233,7 +241,8 @@ function renderSide() {
     .map(([place, count]) => link('place:' + place, place, count)).join('');
 
   $('#extra').innerHTML = link('other', '其他 PDF', state.papers.length - papers.length)
-    + '<a id="open-settings"><span class="name">设置</span></a>';
+    + '<a id="open-settings"><span class="name">设置</span></a>'
+    + (state.update.newer ? `<a id="open-update" class="update"><span class="name">有新版本 ${esc(state.update.latest)}</span></a>` : '');
 }
 
 function rowHtml(paper) {
@@ -629,6 +638,12 @@ function openSettings() {
           跳过系统文件、软件自带的文件和没有下载到本机的 iCloud 文件。</span></div>
         ${state.scan.full ? '<button id="full-stop-2">停止</button>' : '<button id="full-start">开始</button>'}
       </div>
+      <div class="full">
+        <div><b>更新</b><br><span class="muted">当前版本 ${esc(state.version)}${state.update.newer ? `，有新版本 ${esc(state.update.latest)}` : ''}</span></div>
+        <button id="update-check">${state.update.newer ? '查看' : '检查更新'}</button>
+      </div>
+      <label class="check"><input type="checkbox" id="update-auto" ${state.settings.update_auto !== false ? 'checked' : ''}>
+        <span>启动时自动检查更新<br><span class="muted">每天最多一次，只访问 GitHub</span></span></label>
       <div class="buttons"><button id="rescan">重新扫描</button><button class="primary" id="settings-done">完成</button></div>`;
     $('#modal').hidden = false;
     const save = async (changes) => { if (await act('PUT', '/api/settings', changes)) draw(); };
@@ -659,9 +674,112 @@ function openSettings() {
       };
     }
     if ($('#full-stop-2')) $('#full-stop-2').onclick = () => { stopFull(); $('#modal').hidden = true; };
+    $('#update-check').onclick = () => checkUpdate();
+    $('#update-auto').onchange = (event) => save({ update_auto: event.target.checked });
     $('#settings-done').onclick = () => { $('#modal').hidden = true; };
   };
   draw();
+}
+
+// ── updates ─────────────────────────────────────────────────────────────────
+// GitHub is asked at most about once a day (see updates.py). "立即更新" fast-forwards the XPaper
+// folder to the release with git, then restarts the server; if the window app itself changed, the
+// app quits, is rebuilt and opens again (window.xpaperNative.relaunch, set by the app).
+
+let toldUpdate = '';
+function tellUpdate() {
+  if (!state.update.newer || state.update.manual || toldUpdate === state.update.latest) return;
+  toldUpdate = state.update.latest;
+  toast(`XPaper 有新版本 ${state.update.latest}，点左下角查看`, 6000);
+}
+
+function updateModal(title, body, buttons) {
+  $('#modal-box').innerHTML = `<h3>${esc(title)}</h3>${body}<div class="buttons">${buttons}</div>`;
+  $('#modal').hidden = false;
+  const box = $('#modal-box');
+  const on = (selector, handler) => { const button = box.querySelector(selector); if (button) button.onclick = handler; };
+  on('[data-close]', () => { $('#modal').hidden = true; });
+  on('[data-page]', () => { api('POST', '/api/update/page', {}).catch((error) => toast(error.message)); $('#modal').hidden = true; });
+  return on;
+}
+
+async function checkUpdate() {
+  updateModal('检查更新', '<p>正在连接 GitHub…</p>', '');
+  try {
+    const data = await api('POST', '/api/update/check', {});
+    state.update = data.update;
+    renderSide();
+    showUpdate(state.update);
+  } catch (error) {
+    showUpdate({ ok: false, error: error.message });
+  }
+}
+
+function showUpdate(info) {
+  if (info.ok && info.newer) {
+    const notes = info.notes ? `<p class="notes">${esc(info.notes)}</p>` : '';
+    if (info.can_install) {
+      const on = updateModal(`有新版本：${info.latest}`,
+        `<p class="muted">当前版本 ${esc(info.current)}</p>${notes}
+         <p>点“立即更新”：从 GitHub 取回新版本，替换 XPaper 文件夹里的程序后重新载入。文献库、分类、星标和设置都不受影响。</p>`,
+        '<button data-page>查看更新说明</button><button data-close>以后再说</button><button class="primary" data-go>立即更新</button>');
+      on('[data-go]', () => installUpdate(info));
+    } else {
+      updateModal(`有新版本：${info.latest}`,
+        `<p class="muted">当前版本 ${esc(info.current)}</p>${notes}
+         <p>不能在程序里直接更新：${esc(info.why || '')}。可以在 XPaper 文件夹里运行 <code>git pull</code> 和 <code>bin/xpaper install-app</code>。</p>`,
+        '<button data-close>以后再说</button><button class="primary" data-page>打开发布页面</button>');
+    }
+  } else if (info.ok) {
+    updateModal('已经是最新版本', `<p>当前版本 ${esc(info.current || state.version)}。</p>`, '<button class="primary" data-close>好</button>');
+  } else {
+    updateModal('暂时连不上 GitHub', `<p>${esc(info.error || '')}</p><p class="muted">可以稍后再试，或直接打开发布页面查看。</p>`,
+      '<button data-page>打开发布页面</button><button class="primary" data-close>好</button>');
+  }
+}
+
+async function installUpdate(info) {
+  updateModal(`正在更新到 ${info.latest}…`, '<p>正在从 GitHub 取回新版本，请稍候。</p>', '');
+  let done;
+  try {
+    done = await api('POST', '/api/update/install', { tag: info.tag });
+  } catch (error) {
+    updateModal('更新没有完成', `<p>${esc(error.message)}</p><p class="muted">当前版本没有改动。</p>`,
+      '<button data-page>打开发布页面</button><button class="primary" data-close>好</button>');
+    return;
+  }
+  if (done.app && native && window.xpaperNative && window.xpaperNative.relaunch) {
+    const on = updateModal(`已取回 ${info.latest}`,
+      `<p>这次更新改动了窗口程序：XPaper 会关闭，重新生成后再打开，大约需要一分钟。</p>
+       <p>重新打开时 macOS 会再问一次能否访问桌面、下载、文稿文件夹，请点“允许”。</p>`,
+      '<button class="primary" data-go>重新打开</button>');
+    on('[data-go]', () => native.postMessage({ action: 'relaunch', rebuild: true }));
+    return;
+  }
+  updateModal(`正在重新载入…`, '<p>新版本已就位，XPaper 正在重新启动服务。</p>', '');
+  const before = await api('GET', '/api/ping').catch(() => ({}));
+  try { await api('POST', '/api/restart', {}); } catch (error) { /* the server may already be going away */ }
+  const fresh = await waitForRestart(before.started);
+  if (done.app) {
+    updateModal(`已更新到 ${info.latest}`,
+      '<p>这次更新还改动了窗口程序，请在终端里进入 XPaper 文件夹运行 <code>bin/xpaper install-app</code>，然后重新打开 XPaper。</p>',
+      '<button class="primary" data-close>好</button>');
+    $('#modal-box [data-close]').onclick = () => location.reload();
+    return;
+  }
+  if (fresh) location.reload();
+  else updateModal('服务没有重新启动', '<p>请退出 XPaper 再重新打开。</p>', '<button class="primary" data-close>好</button>');
+}
+
+async function waitForRestart(started) {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    try {
+      const reply = await fetch('/api/ping', { cache: 'no-store' });
+      if (reply.ok && (await reply.json()).started !== started) return true;
+    } catch (error) { /* not back yet */ }
+  }
+  return false;
 }
 
 // ── events ──────────────────────────────────────────────────────────────────
@@ -674,6 +792,7 @@ $('#side').addEventListener('click', (event) => {
   }
   if (event.target.closest('#new-cat')) return newCategory();
   if (event.target.closest('#open-settings')) return openSettings();
+  if (event.target.closest('#open-update')) return showUpdate(state.update);
   if (event.target.closest('#full-stop')) return stopFull();
   const link = event.target.closest('a[data-view]');
   if (!link || event.target.tagName === 'INPUT') return;

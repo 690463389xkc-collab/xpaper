@@ -27,7 +27,8 @@ KINDS = ("paper", "other")          # "other": a PDF that is not literature (sli
 TEXT_FIELDS = ("title", "journal", "doi", "abstract", "note")
 EDITABLE = TEXT_FIELDS + ("authors", "year", "kind")
 LOCKABLE = ("title", "authors", "journal", "year", "doi", "abstract", "kind")
-DEFAULT_SETTINGS = {"roots": ["~/Desktop", "~/Downloads", "~/Documents"], "online": True, "theme": "light"}
+DEFAULT_SETTINGS = {"roots": ["~/Desktop", "~/Downloads", "~/Documents"], "online": True, "theme": "light",
+                    "update_auto": True}
 THEMES = ("light", "sepia", "dark", "navy", "forest", "system")   # see web/style.css
 
 SCHEMA = """
@@ -164,8 +165,10 @@ def save_settings(**changes) -> dict:
         current["online"] = bool(changes["online"])
     if "theme" in changes:
         if changes["theme"] not in THEMES:
-            raise XPaperError("主题只能是 light、dark 或 system")
+            raise XPaperError("主题只能是 " + "、".join(THEMES))
         current["theme"] = changes["theme"]
+    if "update_auto" in changes:
+        current["update_auto"] = bool(changes["update_auto"])
     with write() as conn:
         conn.execute("INSERT INTO meta(key, value) VALUES ('settings', ?) "
                      "ON CONFLICT(key) DO UPDATE SET value = excluded.value",

@@ -52,6 +52,7 @@ bin/xpaper serve --open
 | 增减扫描的文件夹 | 左下角“设置” |
 | 配色主题 | 左下角“设置”里的“外观”：浅色、护眼米色、深色、深蓝、墨绿、跟随系统 |
 | 全盘扫描 | “设置”里的“全盘扫描”：找出常用文件夹以外的 PDF（含 iCloud 云盘、移动硬盘），可随时停止 |
+| 更新 | 有新版本时左下角出现“有新版本 x.y.z”，点开后“立即更新”；也可在“设置”里手动检查 |
 | 新收录的文献 | 右下角提示框列出，点标题查看，× 关闭；不关会一直保留 |
 
 ## 在 Claude 里管理
@@ -91,10 +92,24 @@ bin/xpaper theme sepia                    # light / sepia / dark / navy / forest
 - 移动硬盘拔掉后，上面的文献保留在库里，标为“所在的硬盘没有连接”。
 - 全盘扫描找到的文件被删除，会自动从列表去掉（有分类、星标或备注的保留，标为“文件已不在这个位置”）；挪到自动扫描的文件夹以外的地方，要再全盘扫描一次才能接上。
 
+## 更新
+
+- 打开 XPaper 时自动检查有没有新版本，每天最多一次，只访问 GitHub；“设置”里可以关掉。
+- “立即更新”用 git 从本仓库取回新版本的发布标签，快进 XPaper 文件夹后重新载入；文献库、分类、星标和设置不受影响。如果这次更新改动了窗口程序，XPaper 会关闭、重新生成后再打开，macOS 会再问一次文件夹权限。
+- 需要是用 `git clone` 装的，且文件夹里没有手动改过的文件；否则在 XPaper 文件夹里手动更新：
+
+```bash
+git pull
+bin/xpaper install-app
+```
+
+- 从 1.0.0 升级时还没有这个功能，需要手动更新这一次。
+
 ## 数据和联网
 
 - 文献库是 `~/.xpaper/library.db`（SQLite）；删掉它再打开应用会重新扫描，但分类和备注会丢。
 - 联网只发送 DOI 和 arXiv 编号（给 Crossref、OpenAlex、arXiv）。“按标题联网查找”会把那一篇的标题作为搜索词发给 Crossref。可在“设置”里关闭自动联网。
+- 检查更新只请求 GitHub 上本仓库的最新发布信息，不带任何文献内容；GitHub 能看到 IP 地址和 XPaper 版本号。
 - 本地服务只监听 `127.0.0.1:3778`，拒绝来自其他网站的请求。日志在 `~/.xpaper/server.log`。
 - 只依赖 Python 3.9+ 和 macOS 自带的 PDFKit（读取 PDF 的小工具首次使用时用 `swiftc` 编译，需要 Apple 命令行开发者工具）。
 
@@ -111,6 +126,7 @@ xpaper/extract.py      读 PDF：DOI、标题、摘要
 xpaper/pdfmeta.swift   调用 PDFKit 取文字的小工具
 xpaper/lookup.py       Crossref / OpenAlex / arXiv 查询
 xpaper/scanner.py      扫描文件夹、跟踪移动和删除、合并副本与 SI
+xpaper/updates.py      检查和安装更新
 xpaper/server.py       本地 HTTP 服务 + 后台扫描
 xpaper/web/            界面
 xpaper/cli.py          命令行
