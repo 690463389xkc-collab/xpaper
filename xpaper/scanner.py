@@ -433,6 +433,50 @@ def link_supplements() -> int:
     return len(pairs)
 
 
+def recheck(dry_run: bool = False, report=None) -> list:
+    """Read the PDFs in "其他 PDF" again with the current rules, and move the ones that now clearly
+    look like literature into the list. Entries the user moved there by hand stay, and so do those
+    whose only evidence is a DOI that did not check out online. Returns [(id, title)]."""
+    report = report or _quiet
+    conn = store.connect()
+    todo = []
+    for row in conn.execute("SELECT id, locked FROM papers WHERE kind = 'other'").fetchall():
+        if "kind" in json.loads(row["locked"]):
+            continue
+        paths = [f["path"] for f in conn.execute("SELECT path FROM files WHERE paper_id = ? ORDER BY role, path",
+                                                 (row["id"],))]
+        path = next((path for path in paths if os.path.exists(path)), None)
+        if path:
+            todo.append((row["id"], path))
+    found = []
+    with _lock:
+        for start in range(0, len(todo), CHUNK):
+            chunk = todo[start:start + CHUNK]
+            raws = extract.read_pdfs([path for _, path in chunk])
+            for paper_id, path in chunk:
+                hints = extract.analyse(raws.get(path) or {}, path)
+                if hints["kind"] == "paper" and not hints["only_doi"]:
+                    found.append((paper_id, path, hints))
+            report("read", min(start + CHUNK, len(todo)), len(todo))
+        if found and not dry_run:
+            with store.write() as conn:
+                for paper_id, path, hints in found:
+                    locked = set(json.loads(conn.execute("SELECT locked FROM papers WHERE id = ?",
+                                                         (paper_id,)).fetchone()["locked"]))
+                    values = {"kind": "paper", "title": hints["title"], "year": hints["year"],
+                              "authors": json.dumps(hints["authors"], ensure_ascii=False), "abstract": hints["abstract"]}
+                    values = {field: value for field, value in values.items() if field not in locked}
+                    sets = "".join(f"{field} = ?, " for field in values)
+                    conn.execute(f"UPDATE papers SET {sets}lookup = 'none', updated_at = ? WHERE id = ?",
+                                 (*values.values(), store.now(), paper_id))
+                    kept = {key: hints[key] for key in ("si", "only_doi", "dois", "arxiv", "head", "error")}
+                    conn.execute("UPDATE files SET hints = ?, role = ? WHERE paper_id = ? AND digest = "
+                                 "(SELECT digest FROM files WHERE path = ?)",
+                                 (json.dumps(kept, ensure_ascii=False), "si" if hints["si"] else "main", paper_id, path))
+        report("idle", 0, 0)
+    return [(paper_id, hints["title"]) for paper_id, _path, hints in found]
+
+
 # ── one file / one entry at a time (CLI, MCP, the app's buttons) ─────────────
 
 def add(paths: list, online=None) -> list:

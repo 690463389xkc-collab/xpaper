@@ -60,6 +60,14 @@ PAPER_SIGNS = [
     re.compile(r"\bet al\b", re.I),
     re.compile(r"\bjournal\b|\bproceedings\b|\bletters\b|\bchem\.|\bphys\.|\bsoc\.", re.I),
 ]
+# Conference papers often carry no DOI. They count when page 1 has the shape of a paper (an
+# "Abstract" heading, then a numbered introduction) and the venue line such papers print.
+NUMBERED_INTRO = re.compile(r"(?:^|\n)[ \t]*(?:1\.?|I\.)[ \t]*introduction\b", re.I)
+VENUE_LINE = re.compile(
+    r"\b\d{1,2}(?:st|nd|rd|th)\s+(?:annual\s+)?(?:international\s+)?(?:conference|symposium|workshop)\b"
+    r"|\bproceedings of the\b|\bpublished as a conference paper\b"
+    r"|\b(?:NeurIPS|NIPS|ICML|ICLR|CVPR|ICCV|ECCV|ACL|EMNLP|NAACL|AAAI|IJCAI|KDD|SIGIR)\s*['’]?(?:19|20)?\d{2}\b")
+VENUE_YEAR = re.compile(r"\b(?:conference|proceedings|symposium|workshop)\b[^\n]{0,80}?\b((?:19|20)\d{2})\b", re.I)
 
 
 # ── the Swift helper ────────────────────────────────────────────────────────
@@ -278,7 +286,8 @@ def _info_authors(raw: dict) -> list:
     text = one_line(raw.get("author", ""))
     if not text or len(text) < 4 or re.fullmatch(r"[\w.\-]+", text):   # "admin", a user name…
         return []
-    names = [name.strip() for name in re.split(r"\s*;\s*|\s+and\s+|\s*,\s*(?=[A-Z][a-z])", text) if name.strip()]
+    names = [name.strip() for name in re.split(r"\s*;\s*|\s+and\s+|\s*,\s*(?=[A-ZÀ-ÖØ-ÞĀ-ſ][a-zß-öø-ÿĀ-ſ])", text)
+             if name.strip()]
     return names[:40]
 
 
@@ -321,6 +330,8 @@ def analyse(raw: dict, path: str) -> dict:
 
     signs = [bool(sign.search(everything)) for sign in PAPER_SIGNS]
     looks = pages >= 3 and sum(signs) >= 3 and (signs[0] or signs[4])
+    looks = looks or (pages >= 3 and bool(VENUE_LINE.search(page1)) and bool(ABSTRACT_START.search(page1))
+                      and bool(NUMBERED_INTRO.search(page1 + "\n" + page2)))
     attached = is_si and pages >= 2 and len(everything.strip()) > 400
     kind = "paper" if strong or arxiv or attached or looks else "other"
     # A DOI on the first page is the only evidence: it must check out online, or this is not literature.
@@ -335,6 +346,7 @@ def analyse(raw: dict, path: str) -> dict:
 
     year = None
     stamp = re.search(r"(?:©|\(c\)|copyright|published|received|accepted)[^\n]{0,40}?((?:19|20)\d{2})", page1, re.I)
+    stamp = stamp or VENUE_YEAR.search(page1)
     if stamp and kind == "paper":
         year = int(stamp.group(1))
 
