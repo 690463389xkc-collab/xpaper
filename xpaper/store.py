@@ -77,8 +77,10 @@ CREATE TABLE IF NOT EXISTS highlights (
     page    INTEGER NOT NULL,                -- 0-based
     rects   TEXT NOT NULL,                   -- [[x, y, width, height], ...] in PDF page space, one per line
     color   TEXT NOT NULL DEFAULT 'yellow',
-    text    TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL
+    text    TEXT NOT NULL DEFAULT '',        -- the highlighted text
+    created TEXT NOT NULL,
+    note    TEXT NOT NULL DEFAULT '',        -- the reader's own comment
+    kind    TEXT NOT NULL DEFAULT 'highlight' -- 'highlight', or 'note': a comment pinned at a point (rects: [[x, y, 0, 0]])
 );
 CREATE INDEX IF NOT EXISTS highlights_digest ON highlights(digest);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -127,6 +129,13 @@ def _migrate(conn) -> None:
             conn.execute("ALTER TABLE papers ADD COLUMN starred INTEGER NOT NULL DEFAULT 0")
         except sqlite3.OperationalError:   # another process added it first
             pass
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(highlights)")}
+    for column, kind in (("note", "TEXT NOT NULL DEFAULT ''"), ("kind", "TEXT NOT NULL DEFAULT 'highlight'")):
+        if column not in columns:
+            try:
+                conn.execute(f"ALTER TABLE highlights ADD COLUMN {column} {kind}")
+            except sqlite3.OperationalError:
+                pass
 
 
 @contextmanager
@@ -547,6 +556,8 @@ def categorize(refs, add=(), remove=(), replace=None, create=False) -> list:
 # Single statements outside write(): a highlight does not change the list, so the page need not reload.
 
 HIGHLIGHT_COLORS = ("yellow", "green", "blue", "pink")
+HIGHLIGHT_KINDS = ("highlight", "note")
+NOTE_LIMIT = 20000
 
 
 def _digest_of(path: str) -> str:
@@ -557,8 +568,15 @@ def _digest_of(path: str) -> str:
 
 
 def _highlight(row) -> dict:
-    return {"id": row["id"], "page": row["page"], "rects": json.loads(row["rects"]), "color": row["color"],
-            "text": row["text"], "created": row["created"]}
+    return {"id": row["id"], "kind": row["kind"], "page": row["page"], "rects": json.loads(row["rects"]),
+            "color": row["color"], "text": row["text"], "note": row["note"], "created": row["created"]}
+
+
+def _note_text(note) -> str:
+    text = str(note or "").strip()
+    if len(text) > NOTE_LIMIT:
+        raise XPaperError(f"批注太长（最多 {NOTE_LIMIT} 字）")
+    return text
 
 
 def highlights(path: str) -> list:
@@ -567,27 +585,46 @@ def highlights(path: str) -> list:
     return [_highlight(row) for row in rows]
 
 
-def add_highlight(path: str, page, rects, color: str = "yellow", text: str = "") -> dict:
+def add_highlight(path: str, page, rects, color: str = "yellow", text: str = "", note: str = "",
+                  kind: str = "highlight") -> dict:
+    """A highlight (one rectangle per line) or, with kind='note', a comment pinned at one point."""
     if color not in HIGHLIGHT_COLORS:
         raise XPaperError("高亮颜色只能是 " + "、".join(HIGHLIGHT_COLORS))
+    if kind not in HIGHLIGHT_KINDS:
+        raise XPaperError("批注类型只能是 " + "、".join(HIGHLIGHT_KINDS))
     try:
         page = int(page)
         boxes = [[float(value) for value in rect] for rect in rects]
     except (TypeError, ValueError):
         raise XPaperError("高亮的位置不对") from None
-    if page < 0 or not boxes or any(len(box) != 4 for box in boxes):
+    if page < 0 or not boxes or any(len(box) != 4 for box in boxes) or (kind == "note" and len(boxes) != 1):
         raise XPaperError("高亮的位置不对")
+    note = _note_text(note)
+    if kind == "note" and not note:
+        raise XPaperError("批注是空的")
     conn = connect()
-    cursor = conn.execute("INSERT INTO highlights(digest, page, rects, color, text, created) VALUES (?, ?, ?, ?, ?, ?)",
-                          (_digest_of(path), page, json.dumps(boxes), color, str(text or "")[:4000], now()))
+    cursor = conn.execute(
+        "INSERT INTO highlights(digest, page, rects, color, text, created, note, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (_digest_of(path), page, json.dumps(boxes), color, str(text or "")[:4000], now(), note, kind))
     return _highlight(conn.execute("SELECT * FROM highlights WHERE id = ?", (cursor.lastrowid,)).fetchone())
 
 
-def set_highlight_color(highlight_id, color: str) -> None:
-    if color not in HIGHLIGHT_COLORS:
-        raise XPaperError("高亮颜色只能是 " + "、".join(HIGHLIGHT_COLORS))
-    if connect().execute("UPDATE highlights SET color = ? WHERE id = ?", (color, int(highlight_id))).rowcount == 0:
+def update_highlight(highlight_id, color=None, note=None) -> dict:
+    """Change the colour and/or the comment of a highlight or pinned note."""
+    changes = {}
+    if color is not None:
+        if color not in HIGHLIGHT_COLORS:
+            raise XPaperError("高亮颜色只能是 " + "、".join(HIGHLIGHT_COLORS))
+        changes["color"] = color
+    if note is not None:
+        changes["note"] = _note_text(note)
+    if not changes:
+        raise XPaperError("没有要改的内容")
+    conn = connect()
+    sets = ", ".join(f"{column} = ?" for column in changes)
+    if conn.execute(f"UPDATE highlights SET {sets} WHERE id = ?", (*changes.values(), int(highlight_id))).rowcount == 0:
         raise LookupError(highlight_id)
+    return _highlight(conn.execute("SELECT * FROM highlights WHERE id = ?", (int(highlight_id),)).fetchone())
 
 
 def delete_highlight(highlight_id) -> None:

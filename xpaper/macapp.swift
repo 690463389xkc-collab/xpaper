@@ -99,13 +99,21 @@ private var highlightsAvailable: Bool {
     return false
 }
 
-/// Paints one page's highlights. PDFKit places it over the page and scales it with the zoom.
-/// Highlights are not PDF annotations: nothing is added to the document, and PDFKit's own
+/// What one page shows, in page space.
+struct OverlayPaint {
+    var fills: [(NSRect, NSColor)] = []    // highlighted lines
+    var badges: [(NSRect, NSColor)] = []   // a dot after a highlight that has a note
+    var pins: [(NSRect, NSColor)] = []     // notes pinned at a point
+    var isEmpty: Bool { fills.isEmpty && badges.isEmpty && pins.isEmpty }
+}
+
+/// Paints one page's highlights and note icons. PDFKit places it over the page and scales it with
+/// the zoom. They are not PDF annotations: nothing is added to the document, and PDFKit's own
 /// markup controls never appear.
 final class HighlightOverlay: NSView {
     let page: PDFPage
     let box: PDFDisplayBox
-    var paint: [(NSRect, NSColor)] = [] { didSet { needsDisplay = true } }
+    var paint = OverlayPaint() { didSet { needsDisplay = true } }
 
     init(page: PDFPage, box: PDFDisplayBox) {
         self.page = page
@@ -127,9 +135,23 @@ final class HighlightOverlay: NSView {
         context.scaleBy(x: bounds.width / shown.width, y: bounds.height / shown.height)
         context.translateBy(x: -shown.minX, y: -shown.minY)
         context.concatenate(page.transform(for: box))
-        for (rect, color) in paint {
+        for (rect, color) in paint.fills {
             context.setFillColor(color.cgColor)
             context.fill(rect)
+        }
+        for (rect, color) in paint.badges {
+            (color.blended(withFraction: 0.45, of: .black) ?? color).setFill()
+            NSBezierPath(ovalIn: rect).fill()
+        }
+        for (rect, color) in paint.pins {
+            let shape = NSBezierPath(roundedRect: rect, xRadius: rect.width * 0.2, yRadius: rect.width * 0.2)
+            color.setFill()
+            shape.fill()
+            shape.lineWidth = max(rect.width / 14, 0.8)
+            NSColor(white: 0.3, alpha: 1).setStroke()
+            shape.stroke()
+            noteGlyph?.draw(in: rect.insetBy(dx: rect.width * 0.22, dy: rect.width * 0.22),
+                            from: .zero, operation: .sourceOver, fraction: 0.8)
         }
     }
 }
@@ -137,6 +159,17 @@ final class HighlightOverlay: NSView {
 /// The reader's PDF view: puts the highlight items at the top of the right-click menu.
 final class ReaderPDFView: PDFView {
     weak var reader: Reader?
+
+    // PDFKit hands clicks to its own inner views; a click on a note icon comes here instead.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let reader = reader, let container = superview, reader.hasNote(at: convert(point, from: container)) { return self }
+        return super.hitTest(point)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let reader = reader, reader.openNote(at: convert(event.locationInWindow, from: nil)) { return }
+        super.mouseDown(with: event)
+    }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let base = super.menu(for: event)
@@ -152,9 +185,234 @@ final class ReaderPDFView: PDFView {
     }
 }
 
+private let pinSize: CGFloat = 16     // a note pinned at a point: icon size in page space
+private let badgeSize: CGFloat = 8    // the dot at the end of a highlight that has a note
+private let notesPanelKey = "readerNotesPanel"
+private let noteGlyph = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: "批注")
+
+private func wrappingLabel(_ text: String, size: CGFloat, color: NSColor, lines: Int, width: CGFloat) -> NSTextField {
+    let label = NSTextField(wrappingLabelWithString: text)
+    label.font = .systemFont(ofSize: size)
+    label.textColor = color
+    label.isSelectable = false
+    label.maximumNumberOfLines = lines
+    label.cell?.truncatesLastVisibleLine = true
+    label.preferredMaxLayoutWidth = width
+    return label
+}
+
+/// A small window for writing a note. What is typed is kept when it closes: 完成, ⌘↩, Esc or a click elsewhere.
+final class NoteEditor: NSViewController, NSPopoverDelegate {
+    enum Result { case text(String), deleted }
+    var finish: ((Result) -> Void)?
+    weak var popover: NSPopover?
+
+    private let quote: String
+    private let initial: String
+    private let canDelete: Bool
+    private let scroll = NSTextView.scrollableTextView()
+    private var textView: NSTextView { scroll.documentView as! NSTextView }
+    private var deleted = false
+
+    init(quote: String, text: String, canDelete: Bool) {
+        self.quote = quote
+        initial = text
+        self.canDelete = canDelete
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func loadView() {
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.font = .systemFont(ofSize: 13)
+        textView.textContainerInset = NSSize(width: 4, height: 6)
+        textView.string = initial
+        scroll.borderType = .bezelBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        var rows: [NSView] = []
+        if !quote.isEmpty {
+            rows.append(wrappingLabel("“\(quote)”", size: 12, color: .secondaryLabelColor, lines: 3, width: 296))
+        }
+        rows.append(scroll)
+        let done = NSButton(title: "完成", target: self, action: #selector(done(_:)))
+        done.keyEquivalent = "\r"
+        done.keyEquivalentModifierMask = .command
+        done.toolTip = "⌘↩"
+        let bar = NSStackView()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        if canDelete { bar.addView(NSButton(title: "删除批注", target: self, action: #selector(remove(_:))), in: .leading) }
+        bar.addView(done, in: .trailing)
+        rows.append(bar)
+
+        let stack = NSStackView(views: rows)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        NSLayoutConstraint.activate([
+            stack.widthAnchor.constraint(equalToConstant: 320),
+            scroll.widthAnchor.constraint(equalToConstant: 296),
+            scroll.heightAnchor.constraint(equalToConstant: 120),
+            bar.widthAnchor.constraint(equalToConstant: 296),
+        ])
+        stack.layoutSubtreeIfNeeded()
+        preferredContentSize = stack.fittingSize
+        view = stack
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        view.window?.makeFirstResponder(textView)
+        textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
+    }
+
+    @objc private func done(_ sender: Any?) { popover?.performClose(sender) }
+
+    @objc private func remove(_ sender: Any?) {
+        deleted = true
+        popover?.performClose(sender)
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        let result: Result = deleted ? .deleted : .text(textView.string)
+        let finish = self.finish
+        self.finish = nil   // once only; also lets the popover and this editor go
+        finish?(result)
+    }
+}
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// The list beside the page: every highlight and note of the paper in reading order.
+/// A click goes there; a double-click opens the note.
+final class NotesPanel: NSView {
+    struct Row { let id: Int; let page: Int; let color: NSColor; let quote: String; let note: String; let pinned: Bool }
+    var onPick: ((Int, Bool) -> Void)?   // id, double-click
+
+    private let list = NSStackView()
+    private let header = NSTextField(labelWithString: "高亮与批注")
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        header.font = .systemFont(ofSize: 12, weight: .semibold)
+        header.textColor = .secondaryLabelColor
+        list.orientation = .vertical
+        list.alignment = .leading
+        list.spacing = 0
+        list.translatesAutoresizingMaskIntoConstraints = false
+        let document = FlippedView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(list)
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = document
+        let line = NSBox()
+        line.boxType = .separator
+        for view in [line, header, scroll] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+        let clip = scroll.contentView
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 270),
+            line.leadingAnchor.constraint(equalTo: leadingAnchor),
+            line.topAnchor.constraint(equalTo: topAnchor),
+            line.bottomAnchor.constraint(equalTo: bottomAnchor),
+            line.widthAnchor.constraint(equalToConstant: 1),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            header.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
+            scroll.leadingAnchor.constraint(equalTo: line.trailingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+            document.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            document.topAnchor.constraint(equalTo: clip.topAnchor),
+            document.widthAnchor.constraint(equalTo: clip.widthAnchor),
+            list.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            list.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            list.topAnchor.constraint(equalTo: document.topAnchor),
+            list.bottomAnchor.constraint(equalTo: document.bottomAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show(_ rows: [Row]) {
+        header.stringValue = rows.isEmpty ? "高亮与批注" : "高亮与批注  \(rows.count)"
+        list.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        guard !rows.isEmpty else {
+            let hint = wrappingLabel("还没有高亮或批注。\n选中文字后按 ⌃⌘H 高亮，⌃⌘N 高亮并批注；在页面空白处右键可以放一条批注。",
+                                     size: 12, color: .secondaryLabelColor, lines: 0, width: 240)
+            let holder = NSStackView(views: [hint])
+            holder.edgeInsets = NSEdgeInsets(top: 4, left: 14, bottom: 4, right: 12)
+            list.addArrangedSubview(holder)
+            return
+        }
+        for row in rows {
+            let view = NoteRow(row)
+            view.onPick = { [weak self] id, double in self?.onPick?(id, double) }
+            list.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
+        }
+    }
+}
+
+private final class NoteRow: NSView {
+    let id: Int
+    var onPick: ((Int, Bool) -> Void)?
+
+    init(_ row: NotesPanel.Row) {
+        id = row.id
+        super.init(frame: .zero)
+        let place = NSTextField(labelWithString: "第 \(row.page) 页" + (row.pinned ? " · 批注" : ""))
+        place.font = .systemFont(ofSize: 11)
+        place.textColor = .secondaryLabelColor
+        let top = NSStackView(views: [NSImageView(image: swatch(row.color)), place])
+        top.spacing = 5
+        var parts: [NSView] = [top]
+        if !row.quote.isEmpty { parts.append(wrappingLabel(row.quote, size: 12, color: .secondaryLabelColor, lines: 4, width: 240)) }
+        if !row.note.isEmpty { parts.append(wrappingLabel(row.note, size: 13, color: .labelColor, lines: 8, width: 240)) }
+        let stack = NSStackView(views: parts)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 9, left: 14, bottom: 9, right: 12)
+        let line = NSBox()
+        line.boxType = .separator
+        for view in [stack, line] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            line.topAnchor.constraint(equalTo: stack.bottomAnchor),
+            line.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            line.trailingAnchor.constraint(equalTo: trailingAnchor),
+            line.heightAnchor.constraint(equalToConstant: 1),
+            line.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        toolTip = "单击跳到这里，双击写批注"
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { frame.contains(point) ? self : nil }   // the whole row is one button
+
+    override func mouseDown(with event: NSEvent) { onPick?(id, event.clickCount >= 2) }
+}
+
 // MARK: - reader
 
-/// One PDF in a tab: thumbnails, zoom, find, highlights, and the page it was left on.
+/// One PDF in a tab: thumbnails, zoom, find, highlights and notes, and the page it was left on.
 final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation {
     let path: String
     let window: NSWindow
@@ -167,8 +425,21 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
     private var matches: [PDFSelection] = []
     private var matchIndex = 0
     private var matchText = ""
-    private struct Mark { let id: Int; var color: String; let page: PDFPage; let rects: [NSRect] }
-    private var marks: [Int: Mark] = [:]   // highlight id in the library → where it is drawn
+    private struct Mark {
+        let id: Int
+        let kind: String          // "highlight", or "note": pinned at a point
+        var color: String
+        var note: String
+        let text: String          // the highlighted text
+        let page: PDFPage
+        let rects: [NSRect]       // page space: one per line, or the pinned point (zero size)
+        let order: Int            // position in the page's text
+        var isPin: Bool { kind == "note" }
+    }
+    private var marks: [Int: Mark] = [:]   // id in the library → where it is drawn
+    private let notesPanel = NotesPanel()
+    private var notePopover: NSPopover?
+    private var panelPending = false
     private var overlays: [ObjectIdentifier: HighlightOverlay] = [:]   // per page on screen
     private var highlightItem: NSMenuToolbarItem?
 
@@ -194,7 +465,10 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
         thumbnails.translatesAutoresizingMaskIntoConstraints = false
         thumbnails.widthAnchor.constraint(equalToConstant: 150).isActive = true
 
-        let stack = NSStackView(views: [thumbnails, pdfView])
+        notesPanel.isHidden = !highlightsAvailable || !UserDefaults.standard.bool(forKey: notesPanelKey)
+        notesPanel.onPick = { [weak self] id, edit in self?.reveal(id, edit: edit) }
+
+        let stack = NSStackView(views: [thumbnails, pdfView, notesPanel])
         stack.orientation = .horizontal
         stack.spacing = 0
         stack.distribution = .fill
@@ -221,6 +495,7 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
         NotificationCenter.default.addObserver(self, selector: #selector(pageChanged),
                                                name: .PDFViewPageChanged, object: pdfView)
         loadHighlights()
+        refreshPanel()
     }
 
     /// Back to the page it was left on (after the tab is on screen, so the layout is known).
@@ -299,7 +574,7 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
         UserDefaults.standard.set(pages, forKey: pagesKey)
     }
 
-    // MARK: highlights
+    // MARK: highlights and notes
 
     private var lastColor: String {
         get { UserDefaults.standard.string(forKey: highlightColorKey) ?? "yellow" }
@@ -314,7 +589,14 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
     }
 
     @objc func xpHighlight(_ sender: Any?) { highlightSelection(lastColor) }
+    @objc func xpHighlightAndNote(_ sender: Any?) { highlightSelection(lastColor, withNote: true) }
     @objc func xpRemoveHighlight(_ sender: Any?) { remove(marksInSelection()) }
+
+    @objc func xpNotesPanel(_ sender: Any?) {
+        notesPanel.isHidden.toggle()
+        UserDefaults.standard.set(!notesPanel.isHidden, forKey: notesPanelKey)
+        rebuildPanel()
+    }
 
     /// A colour from a menu: remembered, and used on the selected text if there is any.
     @objc private func highlightIn(_ sender: NSMenuItem) {
@@ -330,41 +612,68 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
             if let error = error { return self.complain("没能改颜色", error) }
             self.marks[mark.id]?.color = color
             self.repaint(mark.page)
+            self.refreshPanel()
         }
     }
 
     @objc private func removeMark(_ sender: NSMenuItem) { remove([sender.tag]) }
+    @objc private func editMark(_ sender: NSMenuItem) { editNote(sender.tag) }
+
+    @objc private func pinHere(_ sender: NSMenuItem) {
+        guard let spot = sender.representedObject as? NSValue, let page = pdfView.document?.page(at: sender.tag) else { return }
+        addPin(on: page, at: spot.pointValue)
+    }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(xpHighlight(_:)): return highlightsAvailable && hasSelection
+        case #selector(xpHighlight(_:)), #selector(xpHighlightAndNote(_:)): return highlightsAvailable && hasSelection
         case #selector(xpRemoveHighlight(_:)): return !marksInSelection().isEmpty
+        case #selector(xpNotesPanel(_:)):
+            item.state = notesPanel.isHidden ? .off : .on
+            return highlightsAvailable
         default: return true
         }
     }
 
-    /// Right-click items: highlight the selected text, or recolour / remove the highlight under the pointer.
+    /// Right-click items: highlight the selected text; recolour, annotate or remove the highlight or note
+    /// under the pointer; or pin a note on an empty spot.
     func contextItems(at point: NSPoint) -> [NSMenuItem] {
         var items: [NSMenuItem] = []
         guard highlightsAvailable else { return items }
+        func entry(_ title: String, _ action: Selector?, tag: Int = 0) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.tag = tag
+            return item
+        }
         if hasSelection {
-            let now = NSMenuItem(title: "高亮（\(highlightLabel(lastColor))）", action: #selector(xpHighlight(_:)), keyEquivalent: "")
+            let now = entry("高亮（\(highlightLabel(lastColor))）", #selector(xpHighlight(_:)))
             now.image = swatch(highlightColor(lastColor))
-            now.target = self
-            let other = NSMenuItem(title: "用其他颜色高亮", action: nil, keyEquivalent: "")
+            let other = entry("用其他颜色高亮", nil)
             other.submenu = colorMenu(#selector(highlightIn(_:)), current: nil)
-            items += [now, other]
+            items += [now, other, entry("高亮并批注…", #selector(xpHighlightAndNote(_:)))]
         }
         if let id = mark(at: point), let mark = marks[id] {
             if !items.isEmpty { items.append(.separator()) }
-            let colors = NSMenuItem(title: "高亮颜色", action: nil, keyEquivalent: "")
+            let colors = entry(mark.isPin ? "颜色" : "高亮颜色", nil)
             colors.submenu = colorMenu(#selector(recolor(_:)), current: mark.color, tag: id)
-            let remove = NSMenuItem(title: "删除高亮", action: #selector(removeMark(_:)), keyEquivalent: "")
-            remove.tag = id
-            remove.target = self
-            items += [colors, remove]
+            items += [entry(mark.note.isEmpty ? "添加批注…" : "编辑批注…", #selector(editMark(_:)), tag: id), colors,
+                      entry(mark.isPin ? "删除批注" : "删除高亮", #selector(removeMark(_:)), tag: id)]
+        } else if !hasSelection, let document = pdfView.document, let page = pdfView.page(for: point, nearest: false) {
+            let here = entry("在这里添加批注…", #selector(pinHere(_:)), tag: document.index(for: page))
+            here.representedObject = NSValue(point: pdfView.convert(point, to: page))
+            items.append(here)
         }
         return items
+    }
+
+    func hasNote(at point: NSPoint) -> Bool { highlightsAvailable && icon(at: point) != nil }
+
+    /// A click on a note icon opens the note (instead of starting a text selection).
+    func openNote(at point: NSPoint) -> Bool {
+        guard highlightsAvailable, let id = icon(at: point) else { return false }
+        editNote(id)
+        return true
     }
 
     private func colorMenu(_ action: Selector, current: String?, tag: Int = 0) -> NSMenu {
@@ -387,9 +696,9 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
         item.menu = colorMenu(#selector(highlightIn(_:)), current: lastColor)
     }
 
-    private func highlightSelection(_ color: String) {
-        guard let document = pdfView.document, let selection = pdfView.currentSelection else { return NSSound.beep() }
-        // One saved highlight per page, one rectangle per line (PDF page space).
+    /// The selected text, one entry per page: line rectangles (PDF page space) and the text.
+    private func selectionChunks() -> [(page: Int, rects: [[Double]], text: String)] {
+        guard let document = pdfView.document, let selection = pdfView.currentSelection else { return [] }
         var pages: [Int: (rects: [[Double]], text: [String])] = [:]
         for line in selection.selectionsByLine() {
             for page in line.pages {
@@ -400,16 +709,102 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
                 if let text = line.string { pages[index, default: ([], [])].text.append(text) }
             }
         }
-        guard !pages.isEmpty else { return NSSound.beep() }
-        pdfView.clearSelection()
-        for (index, entry) in pages.sorted(by: { $0.key < $1.key }) {
-            let body: [String: Any] = ["path": path, "page": index, "rects": entry.rects, "color": color,
-                                       "text": entry.text.joined(separator: " ")]
+        return pages.sorted { $0.key < $1.key }.map { (page: $0.key, rects: $0.value.rects, text: $0.value.text.joined(separator: " ")) }
+    }
+
+    private func highlightSelection(_ color: String, withNote: Bool = false) {
+        let chunks = selectionChunks()
+        guard let first = chunks.first, let page = pdfView.document?.page(at: first.page) else { return NSSound.beep() }
+        guard withNote else {
+            pdfView.clearSelection()
+            return save(chunks, color: color, note: "")
+        }
+        let anchor = first.rects.map { NSRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
+            .reduce(NSRect.null) { $0.union($1) }
+        showEditor(on: page, at: anchor, quote: chunks.map(\.text).joined(separator: " "), text: "",
+                   canDelete: false) { [weak self] result in
+            guard let self = self else { return }
+            self.pdfView.clearSelection()
+            if case .text(let note) = result { self.save(chunks, color: color, note: note) }
+        }
+    }
+
+    /// Saves highlights (one per page); a note goes with the first.
+    private func save(_ chunks: [(page: Int, rects: [[Double]], text: String)], color: String, note: String) {
+        for (number, chunk) in chunks.enumerated() {
+            let body: [String: Any] = ["path": path, "page": chunk.page, "rects": chunk.rects, "color": color,
+                                       "text": chunk.text, "note": number == 0 ? note : ""]
             callServer("POST", "/api/highlights", body) { [weak self] reply, error in
                 guard let self = self else { return }
                 if let mark = reply?["highlight"] as? [String: Any] { self.draw(mark) } else { self.complain("高亮没有保存", error) }
             }
         }
+    }
+
+    /// A note pinned at a point of a page; saved only if something was written.
+    private func addPin(on page: PDFPage, at spot: NSPoint) {
+        guard let index = pdfView.document?.index(for: page) else { return }
+        let color = lastColor
+        let icon = NSRect(x: spot.x - pinSize / 2, y: spot.y - pinSize / 2, width: pinSize, height: pinSize)
+        showEditor(on: page, at: icon, quote: "", text: "", canDelete: false) { [weak self] result in
+            guard let self = self, case .text(let note) = result,
+                  !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let body: [String: Any] = ["path": self.path, "page": index, "rects": [[Double(spot.x), Double(spot.y), 0, 0]],
+                                       "color": color, "note": note, "kind": "note"]
+            callServer("POST", "/api/highlights", body) { [weak self] reply, error in
+                guard let self = self else { return }
+                if let mark = reply?["highlight"] as? [String: Any] { self.draw(mark) } else { self.complain("批注没有保存", error) }
+            }
+        }
+    }
+
+    private func editNote(_ id: Int) {
+        guard let mark = marks[id], let anchor = iconRect(mark) ?? mark.rects.first else { return }
+        showEditor(on: mark.page, at: anchor, quote: mark.text, text: mark.note,
+                   canDelete: mark.isPin || !mark.note.isEmpty) { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .deleted:
+                if mark.isPin { self.remove([id]) } else { self.saveNote(id, "") }
+            case .text(let text):
+                let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard text != self.marks[id]?.note else { return }
+                if mark.isPin && text.isEmpty { self.remove([id]) } else { self.saveNote(id, text) }
+            }
+        }
+    }
+
+    private func saveNote(_ id: Int, _ text: String) {
+        callServer("PATCH", "/api/highlights/\(id)", ["note": text]) { [weak self] reply, error in
+            guard let self = self else { return }
+            if let error = error { return self.complain("批注没有保存", error) }
+            guard let page = self.marks[id]?.page else { return }
+            self.marks[id]?.note = (reply?["highlight"] as? [String: Any])?["note"] as? String ?? text
+            self.repaint(page)
+            self.refreshPanel()
+        }
+    }
+
+    private func showEditor(on page: PDFPage, at rect: NSRect, quote: String, text: String, canDelete: Bool,
+                            then finish: @escaping (NoteEditor.Result) -> Void) {
+        notePopover?.close()   // an open one keeps its text first
+        let editor = NoteEditor(quote: quote, text: text, canDelete: canDelete)
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = editor
+        popover.delegate = editor
+        editor.popover = popover
+        editor.finish = { [weak self, weak popover] result in
+            if let self = self, self.notePopover === popover { self.notePopover = nil }
+            finish(result)
+        }
+        notePopover = popover
+        var anchor = pdfView.convert(rect, from: page).insetBy(dx: -2, dy: -2)
+        if !pdfView.bounds.intersects(anchor) {   // scrolled away: bring it into view first
+            pdfView.go(to: rect.insetBy(dx: -40, dy: -60), on: page)
+            anchor = pdfView.convert(rect, from: page).insetBy(dx: -2, dy: -2)
+        }
+        popover.show(relativeTo: anchor.intersection(pdfView.bounds), of: pdfView, preferredEdge: .maxY)
     }
 
     private func loadHighlights() {
@@ -420,18 +815,49 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
         }
     }
 
-    /// Shows one saved highlight (drawn on screen only; the file is never written).
+    /// Shows one saved highlight or note (drawn on screen only; the file is never written).
     private func draw(_ data: [String: Any]) {
         guard let id = data["id"] as? Int, marks[id] == nil, let index = data["page"] as? Int,
               let page = pdfView.document?.page(at: index), let rects = data["rects"] as? [[Double]] else { return }
         let boxes = rects.filter { $0.count == 4 }.map { NSRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
-        marks[id] = Mark(id: id, color: data["color"] as? String ?? "yellow", page: page, rects: boxes)
+        guard let first = boxes.first else { return }
+        marks[id] = Mark(id: id, kind: data["kind"] as? String ?? "highlight", color: data["color"] as? String ?? "yellow",
+                         note: data["note"] as? String ?? "", text: data["text"] as? String ?? "",
+                         page: page, rects: boxes, order: readingOrder(page, first))
         repaint(page)
+        refreshPanel()
     }
 
-    fileprivate func paint(for page: PDFPage) -> [(NSRect, NSColor)] {
-        marks.values.filter { $0.page == page }.sorted { $0.id < $1.id }
-            .flatMap { mark in mark.rects.map { ($0, highlightColor(mark.color)) } }
+    /// Where a spot falls in the page's text, for listing in reading order (two columns included).
+    private func readingOrder(_ page: PDFPage, _ rect: NSRect) -> Int {
+        for drop in stride(from: 0, through: 60, by: 4) {   // a pinned note may sit just above a line
+            let index = page.characterIndex(at: NSPoint(x: rect.minX + 1, y: rect.midY - CGFloat(drop)))
+            if index >= 0 { return index }
+        }
+        return Int.max
+    }
+
+    /// Where a mark's note icon sits (page space): a pinned note at its point, a highlight's note
+    /// at the end of its first line.
+    private func iconRect(_ mark: Mark) -> NSRect? {
+        guard let first = mark.rects.first else { return nil }
+        if mark.isPin {
+            return NSRect(x: first.minX - pinSize / 2, y: first.minY - pinSize / 2, width: pinSize, height: pinSize)
+        }
+        guard !mark.note.isEmpty else { return nil }
+        return NSRect(x: first.maxX + 1.5, y: first.maxY - badgeSize, width: badgeSize, height: badgeSize)
+    }
+
+    fileprivate func paint(for page: PDFPage) -> OverlayPaint {
+        var paint = OverlayPaint()
+        for mark in marks.values.filter({ $0.page == page }).sorted(by: { $0.id < $1.id }) {
+            let color = highlightColor(mark.color)
+            if !mark.isPin { paint.fills += mark.rects.map { ($0, color) } }
+            if let icon = iconRect(mark) {
+                if mark.isPin { paint.pins.append((icon, color)) } else { paint.badges.append((icon, color)) }
+            }
+        }
+        return paint
     }
 
     /// Redraws a page's highlights if the page is on screen (otherwise its overlay is made with them).
@@ -439,22 +865,63 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
         overlays[ObjectIdentifier(page)]?.paint = paint(for: page)
     }
 
+    /// Rebuilds the list beside the page once the current batch of changes is done.
+    private func refreshPanel() {
+        guard !panelPending else { return }
+        panelPending = true
+        DispatchQueue.main.async { [weak self] in
+            self?.panelPending = false
+            self?.rebuildPanel()
+        }
+    }
+
+    private func rebuildPanel() {
+        guard !notesPanel.isHidden, let document = pdfView.document else { return }
+        let ordered = marks.values.sorted {
+            let pages = (document.index(for: $0.page), document.index(for: $1.page))
+            return pages.0 != pages.1 ? pages.0 < pages.1 : ($0.order, $0.id) < ($1.order, $1.id)
+        }
+        notesPanel.show(ordered.map {
+            NotesPanel.Row(id: $0.id, page: document.index(for: $0.page) + 1, color: highlightColor($0.color),
+                           quote: $0.text, note: $0.note, pinned: $0.isPin)
+        })
+    }
+
+    /// From the list: go to a highlight or note; a double-click also opens its note.
+    private func reveal(_ id: Int, edit: Bool) {
+        guard let mark = marks[id] else { return }
+        let area = ((iconRect(mark).map { [$0] } ?? []) + mark.rects).reduce(NSRect.null) { $0.union($1) }
+        pdfView.go(to: area.insetBy(dx: -40, dy: -60), on: mark.page)
+        if edit { DispatchQueue.main.async { self.editNote(id) } }
+    }
+
     private func remove(_ ids: [Int]) {
         for id in ids {
             callServer("DELETE", "/api/highlights/\(id)") { [weak self] _, error in
                 guard let self = self else { return }
-                if let error = error, error != "not found" { return self.complain("没能删除高亮", error) }
+                if let error = error, error != "not found" { return self.complain("没能删除", error) }
                 if let gone = self.marks.removeValue(forKey: id) { self.repaint(gone.page) }
+                self.refreshPanel()
             }
         }
     }
 
-    /// The highlight under a point of the PDF view, if any.
-    private func mark(at point: NSPoint) -> Int? {
+    /// The note icon under a point of the PDF view, if any.
+    private func icon(at point: NSPoint) -> Int? {
         guard let page = pdfView.page(for: point, nearest: false) else { return nil }
         let spot = pdfView.convert(point, to: page)
         return marks.values.first { mark in
-            mark.page == page && mark.rects.contains { $0.insetBy(dx: -1, dy: -1).contains(spot) }
+            mark.page == page && (iconRect(mark)?.insetBy(dx: -2, dy: -2).contains(spot) ?? false)
+        }?.id
+    }
+
+    /// The note icon or highlight under a point of the PDF view, if any.
+    private func mark(at point: NSPoint) -> Int? {
+        if let id = icon(at: point) { return id }
+        guard let page = pdfView.page(for: point, nearest: false) else { return nil }
+        let spot = pdfView.convert(point, to: page)
+        return marks.values.first { mark in
+            !mark.isPin && mark.page == page && mark.rects.contains { $0.insetBy(dx: -1, dy: -1).contains(spot) }
         }?.id
     }
 
@@ -466,7 +933,7 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
             for page in line.pages { boxes.append((page, line.bounds(for: page))) }
         }
         return marks.values.filter { mark in
-            boxes.contains { $0.page == mark.page && mark.rects.contains(where: $0.box.intersects) }
+            !mark.isPin && boxes.contains { $0.page == mark.page && mark.rects.contains(where: $0.box.intersects) }
         }.map(\.id).sorted()
     }
 
@@ -478,6 +945,7 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
     }
 
     func windowWillClose(_ notification: Notification) {
+        notePopover?.close()   // keeps what was typed
         NotificationCenter.default.removeObserver(self)
         onClose?(self)
     }
@@ -486,10 +954,12 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
 
     private let order: [NSToolbarItem.Identifier] = [
         .init("thumbs"), .init("zoomOut"), .init("zoomIn"), .init("fit"), .init("page"),
-        .flexibleSpace, .init("highlight"), .init("search"), .init("open"), .init("reveal"),
+        .flexibleSpace, .init("highlight"), .init("notes"), .init("search"), .init("open"), .init("reveal"),
     ]
 
-    private var shown: [NSToolbarItem.Identifier] { highlightsAvailable ? order : order.filter { $0.rawValue != "highlight" } }
+    private var shown: [NSToolbarItem.Identifier] {
+        highlightsAvailable ? order : order.filter { !["highlight", "notes"].contains($0.rawValue) }
+    }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { shown }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { shown }
@@ -514,6 +984,7 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
         case "fit": return button("arrow.left.and.right", "适合宽度", #selector(xpFitWidth(_:)))
         case "open": return button("arrow.up.forward.app", "用默认应用打开", #selector(xpOpenElsewhere(_:)))
         case "reveal": return button("folder", "在 Finder 中显示", #selector(xpReveal(_:)))
+        case "notes": return button("sidebar.right", "高亮与批注", #selector(xpNotesPanel(_:)))
         case "highlight":
             let item = NSMenuToolbarItem(itemIdentifier: id)
             item.label = "高亮"
@@ -847,6 +1318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             item("查找上一个", #selector(Reader.xpFindPrevious(_:)), "g", [.command, .shift]),
             .separator(),
             item("高亮所选文字", #selector(Reader.xpHighlight(_:)), "h", [.command, .control]),
+            item("高亮并批注…", #selector(Reader.xpHighlightAndNote(_:)), "n", [.command, .control]),
             item("删除所选文字上的高亮", #selector(Reader.xpRemoveHighlight(_:)), ""),
         ])
         let reloadItem = item("重新载入文献库", #selector(reload), "r")
@@ -858,6 +1330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             item("缩小", #selector(Reader.xpZoomOut(_:)), "-"),
             item("适合宽度", #selector(Reader.xpFitWidth(_:)), "0"),
             item("缩略图", #selector(Reader.xpThumbnails(_:)), "t", [.command, .option]),
+            item("高亮与批注", #selector(Reader.xpNotesPanel(_:)), "n", [.command, .option]),
             .separator(),
             item("用默认应用打开", #selector(Reader.xpOpenElsewhere(_:)), "o", [.command, .shift]),
             item("在 Finder 中显示", #selector(Reader.xpReveal(_:)), "r", [.command, .shift]),

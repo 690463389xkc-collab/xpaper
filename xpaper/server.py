@@ -275,7 +275,8 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if path == "/api/highlights":
             return {"highlight": store.add_highlight(body.get("path") or "", body.get("page"), body.get("rects") or [],
-                                                     str(body.get("color") or "yellow"), body.get("text") or "")}
+                                                     str(body.get("color") or "yellow"), body.get("text") or "",
+                                                     body.get("note") or "", str(body.get("kind") or "highlight"))}
         if path == "/api/update/check":
             return {"update": self.server.updater.check(manual=True)}
         if path == "/api/update/install":
@@ -298,8 +299,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _patch(self, path: str, body: dict):
         if HIGHLIGHT_PATH.match(path):
-            store.set_highlight_color(HIGHLIGHT_PATH.match(path).group(1), str(body.get("color") or ""))
-            return None
+            color = body.get("color")
+            return {"highlight": store.update_highlight(HIGHLIGHT_PATH.match(path).group(1),
+                                                        None if color is None else str(color), body.get("note"))}
         match = PAPER_PATH.match(path)
         if not match or match.group(2):
             raise LookupError(path)
