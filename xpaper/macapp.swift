@@ -99,6 +99,39 @@ private var highlightsAvailable: Bool {
     return false
 }
 
+// MARK: page colour (painted over the page on screen; the PDF is untouched)
+
+private let pageColorKey = "readerPageColor"   // white, sepia, gray, dark or theme
+private let themeChoiceKey = "themeChoice"     // the theme picked in 设置: light, sepia, dark, navy, forest or system
+private let pageColors: [(name: String, label: String)] = [
+    ("white", "白色"), ("sepia", "米色"), ("gray", "浅灰"), ("dark", "深色"), ("theme", "跟随主题"),
+]
+private let darkPaper = NSColor(srgbRed: 0.15, green: 0.15, blue: 0.15, alpha: 1)   // what white paper turns into
+
+enum PageTone: Equatable {
+    case plain              // as the PDF is
+    case tint(NSColor)      // multiplied onto the page: the paper takes the colour, text stays dark
+    case dark               // colours inverted (pictures too)
+}
+
+private func currentPageTone() -> PageTone {
+    var name = UserDefaults.standard.string(forKey: pageColorKey) ?? "white"
+    if name == "theme" {
+        switch UserDefaults.standard.string(forKey: themeChoiceKey) ?? "light" {
+        case "sepia": name = "sepia"
+        case "dark", "navy", "forest": name = "dark"
+        case "system": name = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? "dark" : "white"
+        default: name = "white"
+        }
+    }
+    switch name {
+    case "sepia": return .tint(NSColor(srgbRed: 0.957, green: 0.925, blue: 0.847, alpha: 1))
+    case "gray": return .tint(NSColor(white: 0.88, alpha: 1))
+    case "dark": return .dark
+    default: return .plain
+    }
+}
+
 /// What one page shows, in page space.
 struct OverlayPaint {
     var fills: [(NSRect, NSColor)] = []    // highlighted lines
@@ -107,54 +140,85 @@ struct OverlayPaint {
     var isEmpty: Bool { fills.isEmpty && badges.isEmpty && pins.isEmpty }
 }
 
-/// Paints one page's highlights and note icons. PDFKit places it over the page and scales it with
-/// the zoom. They are not PDF annotations: nothing is added to the document, and PDFKit's own
-/// markup controls never appear.
+/// One page's overlay: the page colour and the highlights and note icons, in one layer blended onto
+/// the page (a second layer inside it would not blend with the page). PDFKit places it over the page
+/// and scales it with the zoom. Nothing is added to the document, and PDFKit's own markup controls
+/// never appear.
 final class HighlightOverlay: NSView {
     let page: PDFPage
     let box: PDFDisplayBox
     var paint = OverlayPaint() { didSet { needsDisplay = true } }
+    var tone: PageTone = .plain { didSet { if tone != oldValue { applyTone() } } }
 
-    init(page: PDFPage, box: PDFDisplayBox) {
+    init(page: PDFPage, box: PDFDisplayBox, tone: PageTone) {
         self.page = page
         self.box = box
+        self.tone = tone
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.compositingFilter = CIFilter(name: "CIMultiplyBlendMode")   // like a highlighter: text stays dark
+        applyTone()
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }   // clicks and selection go to the page
 
+    /// Multiplied, like a highlighter: the paper takes the colour and text stays dark. A dark page is
+    /// the difference from a light grey: white paper turns dark, black text light; so everything drawn
+    /// on it goes in as the opposite colour.
+    private func applyTone() {
+        layer?.compositingFilter = CIFilter(name: tone == .dark ? "CIDifferenceBlendMode" : "CIMultiplyBlendMode")
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        let dark = tone == .dark
+        switch tone {
+        case .plain: break
+        case .tint(let color): color.setFill(); bounds.fill()
+        case .dark: darkPageInk.setFill(); bounds.fill()
+        }
         guard !paint.isEmpty, let context = NSGraphicsContext.current?.cgContext else { return }
+        func shown(_ color: NSColor) -> NSColor { dark ? opposite(color) : color }
         // Page space → the displayed box (crop, rotation) → this view's size.
-        let shown = page.bounds(for: box).applying(page.transform(for: box))
-        guard shown.width > 0, shown.height > 0 else { return }
-        context.scaleBy(x: bounds.width / shown.width, y: bounds.height / shown.height)
-        context.translateBy(x: -shown.minX, y: -shown.minY)
+        let area = page.bounds(for: box).applying(page.transform(for: box))
+        guard area.width > 0, area.height > 0 else { return }
+        context.scaleBy(x: bounds.width / area.width, y: bounds.height / area.height)
+        context.translateBy(x: -area.minX, y: -area.minY)
         context.concatenate(page.transform(for: box))
         for (rect, color) in paint.fills {
-            context.setFillColor(color.cgColor)
+            context.setFillColor(shown(dark ? color.blended(withFraction: 0.55, of: .black) ?? color : color).cgColor)
             context.fill(rect)
         }
         for (rect, color) in paint.badges {
-            (color.blended(withFraction: 0.45, of: .black) ?? color).setFill()
+            shown(dark ? color : color.blended(withFraction: 0.45, of: .black) ?? color).setFill()
             NSBezierPath(ovalIn: rect).fill()
         }
         for (rect, color) in paint.pins {
             let shape = NSBezierPath(roundedRect: rect, xRadius: rect.width * 0.2, yRadius: rect.width * 0.2)
-            color.setFill()
+            shown(color).setFill()
             shape.fill()
             shape.lineWidth = max(rect.width / 14, 0.8)
-            NSColor(white: 0.3, alpha: 1).setStroke()
+            shown(NSColor(white: 0.3, alpha: 1)).setStroke()
             shape.stroke()
-            noteGlyph?.draw(in: rect.insetBy(dx: rect.width * 0.22, dy: rect.width * 0.22),
-                            from: .zero, operation: .sourceOver, fraction: 0.8)
+            (dark ? noteGlyphLight : noteGlyph)?.draw(in: rect.insetBy(dx: rect.width * 0.22, dy: rect.width * 0.22),
+                                                     from: .zero, operation: .sourceOver, fraction: 0.8)
         }
     }
 }
+
+/// The colour that, drawn on a dark page, shows as `color` over white paper. The difference is taken
+/// in linear light, so this goes through the sRGB curve both ways.
+private func opposite(_ color: NSColor) -> NSColor {
+    guard let rgb = color.usingColorSpace(.sRGB) else { return color }
+    func linear(_ value: CGFloat) -> CGFloat { value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4) }
+    func encoded(_ value: CGFloat) -> CGFloat { value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1 / 2.4) - 0.055 }
+    func flip(_ value: CGFloat) -> CGFloat { encoded(1 - linear(min(max(value, 0), 1))) }
+    return NSColor(srgbRed: flip(rgb.redComponent), green: flip(rgb.greenComponent), blue: flip(rgb.blueComponent),
+                   alpha: rgb.alphaComponent)
+}
+private let darkPageInk = opposite(darkPaper)   // white paper → darkPaper, black text → nearly white
+private let darkSelection = opposite(NSColor(srgbRed: 0.22, green: 0.36, blue: 0.62, alpha: 1))   // shows as blue, not inverted to gold
 
 /// The reader's PDF view: puts the highlight items at the top of the right-click menu.
 final class ReaderPDFView: PDFView {
@@ -189,6 +253,7 @@ private let pinSize: CGFloat = 16     // a note pinned at a point: icon size in 
 private let badgeSize: CGFloat = 8    // the dot at the end of a highlight that has a note
 private let notesPanelKey = "readerNotesPanel"
 private let noteGlyph = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: "批注")
+private let noteGlyphLight = noteGlyph?.withSymbolConfiguration(.init(paletteColors: [.white]))   // drawn on dark pages
 
 private func wrappingLabel(_ text: String, size: CGFloat, color: NSColor, lines: Int, width: CGFloat) -> NSTextField {
     let label = NSTextField(wrappingLabelWithString: text)
@@ -441,6 +506,8 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
     private var notePopover: NSPopover?
     private var panelPending = false
     private var overlays: [ObjectIdentifier: HighlightOverlay] = [:]   // per page on screen
+    private var tone = currentPageTone()
+    private var surround = NSColor.white   // the theme's background
     private var highlightItem: NSMenuToolbarItem?
 
     init?(path: String, title: String) {
@@ -494,6 +561,8 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
 
         NotificationCenter.default.addObserver(self, selector: #selector(pageChanged),
                                                name: .PDFViewPageChanged, object: pdfView)
+        NotificationCenter.default.addObserver(self, selector: #selector(selectionChanged),
+                                               name: .PDFViewSelectionChanged, object: pdfView)
         loadHighlights()
         refreshPanel()
     }
@@ -510,10 +579,31 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
     func style(_ appearance: NSAppearance?, _ background: NSColor) {
         window.appearance = appearance
         window.backgroundColor = background
-        let dark = window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        // Pages are white; a light theme gets a slightly darker surround so their edges show.
-        pdfView.backgroundColor = dark ? background : background.blended(withFraction: 0.07, of: .black) ?? background
         thumbnails.backgroundColor = background
+        surround = background
+        applyTone()
+    }
+
+    /// Paints the pages in the colour picked under 显示 → 页面颜色 (which can follow the theme).
+    func applyTone() {
+        tone = highlightsAvailable ? currentPageTone() : .plain
+        for overlay in overlays.values { overlay.tone = tone }
+        selectionChanged()
+        let dark = window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        // A light theme gets a slightly darker surround so the page edges show; dark pages a dark one.
+        if dark { pdfView.backgroundColor = surround }
+        else if tone == .dark { pdfView.backgroundColor = NSColor(srgbRed: 0.1, green: 0.1, blue: 0.1, alpha: 1) }
+        else { pdfView.backgroundColor = surround.blended(withFraction: 0.07, of: .black) ?? surround }
+    }
+
+    /// A dark page inverts the selection too; it gets the colour that shows as the usual blue.
+    @objc private func selectionChanged() {
+        guard let selection = pdfView.currentSelection else { return }
+        let wanted = tone == .dark ? darkSelection : nil
+        if selection.color != wanted {
+            selection.color = wanted
+            pdfView.setCurrentSelection(selection, animate: false)
+        }
     }
 
     // MARK: actions (menu items reach these through the responder chain: the window's delegate)
@@ -1018,7 +1108,7 @@ final class Reader: NSObject, NSWindowDelegate, NSToolbarDelegate, NSMenuItemVal
 @available(macOS 13, *)
 extension Reader: PDFPageOverlayViewProvider {
     func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> NSView? {
-        let overlay = HighlightOverlay(page: page, box: view.displayBox)
+        let overlay = HighlightOverlay(page: page, box: view.displayBox, tone: tone)
         overlay.paint = paint(for: page)
         overlays[ObjectIdentifier(page)] = overlay
         return overlay
@@ -1031,7 +1121,7 @@ extension Reader: PDFPageOverlayViewProvider {
 
 // MARK: - app
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler, NSMenuItemValidation {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var server: Process?
@@ -1182,6 +1272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         case "theme":
             look = body["theme"] as? String ?? "light"
             UserDefaults.standard.set(look, forKey: themeKey)
+            UserDefaults.standard.set(body["choice"] as? String ?? look, forKey: themeChoiceKey)
             if let text = body["background"] as? String, let color = cssColor(text) {
                 background = color
                 UserDefaults.standard.set(text, forKey: backgroundKey)
@@ -1281,6 +1372,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     // MARK: menu
 
+    /// 显示 → 页面颜色: for every reader tab, remembered.
+    private func pageColorItem() -> NSMenuItem {
+        let holder = NSMenuItem(title: "页面颜色", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "页面颜色")
+        for (index, entry) in pageColors.enumerated() {
+            if index == pageColors.count - 1 { submenu.addItem(.separator()) }
+            let choice = NSMenuItem(title: entry.label, action: #selector(pickPageColor(_:)), keyEquivalent: "")
+            choice.target = self
+            choice.representedObject = entry.name
+            submenu.addItem(choice)
+        }
+        holder.submenu = submenu
+        return holder
+    }
+
+    @objc private func pickPageColor(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        UserDefaults.standard.set(name, forKey: pageColorKey)
+        for reader in readers.values { reader.applyTone() }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(pickPageColor(_:)) {
+            item.state = (UserDefaults.standard.string(forKey: pageColorKey) ?? "white") == item.representedObject as? String ? .on : .off
+            return highlightsAvailable   // painted in the page overlays (macOS 13 and later)
+        }
+        return true
+    }
+
     private func buildMenu() {
         let bar = NSMenu()
         func menu(_ title: String, _ items: [NSMenuItem]) {
@@ -1331,6 +1451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             item("适合宽度", #selector(Reader.xpFitWidth(_:)), "0"),
             item("缩略图", #selector(Reader.xpThumbnails(_:)), "t", [.command, .option]),
             item("高亮与批注", #selector(Reader.xpNotesPanel(_:)), "n", [.command, .option]),
+            pageColorItem(),
             .separator(),
             item("用默认应用打开", #selector(Reader.xpOpenElsewhere(_:)), "o", [.command, .shift]),
             item("在 Finder 中显示", #selector(Reader.xpReveal(_:)), "r", [.command, .shift]),

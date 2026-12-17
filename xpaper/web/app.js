@@ -33,9 +33,9 @@ function applyTheme() {
   // The window's title bar and the reader tabs follow: appearance plus the page colour.
   const look = choice === 'system' ? 'system' : (DARK_THEMES.includes(choice) ? 'dark' : 'light');
   const background = getComputedStyle(document.body).backgroundColor;
-  if (nativeTheme !== look + background) {
-    nativeTheme = look + background;
-    native.postMessage({ action: 'theme', theme: look, background });
+  if (nativeTheme !== choice + look + background) {
+    nativeTheme = choice + look + background;
+    native.postMessage({ action: 'theme', theme: look, choice, background });   // choice: for 页面颜色 → 跟随主题
   }
 }
 darkQuery.addEventListener('change', applyTheme);
